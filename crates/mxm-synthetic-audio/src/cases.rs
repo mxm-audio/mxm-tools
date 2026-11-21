@@ -2018,7 +2018,12 @@ pub fn write_listing(out: &Path, lines: &[String]) -> Result<()> {
     let mut rows: Vec<String> = Vec::new();
     if let Ok(old) = std::fs::read_to_string(&path) {
         for line in old.lines().skip(1) {
-            if !new.contains(&line.split('\t').next().unwrap_or("")) {
+            let mut cols = line.split('\t');
+            let slug = cols.next().unwrap_or("");
+            // An old row stays while its sound does: a case renamed or dropped since, its files
+            // removed, leaves no row behind.
+            let kept = cols.next().is_some_and(|file| out.join(file).exists());
+            if kept && !new.contains(&slug) {
                 rows.push(line.to_owned());
             }
         }
@@ -2247,5 +2252,30 @@ mod tests {
         );
         assert_eq!(midi_of(&Json::Str("Bb3".into())).unwrap(), 58.0);
         assert_eq!(midi_of(&Json::Str("F#2".into())).unwrap(), 42.0);
+    }
+
+    #[test]
+    fn a_listing_keeps_an_old_row_only_while_its_sound_is_there() {
+        let out = std::env::temp_dir().join(format!("synthetic-listing-{}", std::process::id()));
+        std::fs::create_dir_all(out.join("l")).unwrap();
+        std::fs::write(out.join("l/kept.wav"), b"").unwrap();
+        let header = LISTING_HEADER;
+        std::fs::write(
+            out.join("listing.tsv"),
+            format!(
+                "{header}\nkept\tl/kept.wav\tl\nrenamed\tl/renamed.wav\tl\nmade\tl/made.wav\tl\n"
+            ),
+        )
+        .unwrap();
+        write_listing(&out, &["made\tl/made.wav\tl\tnew".to_owned()]).unwrap();
+        let text = std::fs::read_to_string(out.join("listing.tsv")).unwrap();
+        let slugs: Vec<&str> = text
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split('\t').next())
+            .collect();
+        assert_eq!(slugs, ["kept", "made"]);
+        assert!(text.contains("made\tl/made.wav\tl\tnew"));
+        std::fs::remove_dir_all(&out).unwrap();
     }
 }

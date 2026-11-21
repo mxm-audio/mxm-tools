@@ -142,7 +142,8 @@ Under `<out>/<list>/`: `<slug>.wav` (mono, 32-bit float) and a folder `<slug>/`:
 - `Notes_1_<slug>.txt` and `F0s_1_<slug>.txt` in URMP's format.
 
 `<out>/listing.tsv` lists every case: slug, path, list, case, rate, key mask, range, tiers,
-seconds, notes.
+seconds, notes. A run adds its cases to it and keeps an earlier run's rows while their files are
+there: to make a list afresh, remove its folder first.
 
 ## Again on another f0
 
