@@ -85,6 +85,11 @@ are the closures. The line takes:
 The truth's F and B columns are the formants sounded, block by block, and `hnr_db` the
 aspiration's level turned round.
 
+A voice's level follows its pitch, as a glottal source's does: at one source setting a note an
+octave up sounds about 8–10 dB louder, more where a harmonic meets F1 (a bass's E2 to a soprano's
+E5, 26 dB; a baritone's G2 20 dB under its G4). A case that means its notes at one level sets
+`level_db` per note.
+
 ## Notes and their f0
 
 A note: `pitch` (MIDI or a name, `Bb3`), `length` s, and `at` s or `gap` s after the one before
