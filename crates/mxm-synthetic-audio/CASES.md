@@ -54,7 +54,8 @@ A line has a `profile` and a `source`:
     the profile's resonances, per line or per note; a harmonic the vibrato sweeps across a narrow
     one rises and falls with it. The truth's F and B columns are these.
   - `follow_db_per_100c`: each harmonic's level, from the 1st, moving this many dB per 100 c the
-    pitch strays from its note (drift, vibrato, transitions), as a measured voice's do.
+    pitch strays from its note (drift, vibrato, transitions), as a measured voice's do; the stray
+    is held to ±300 c (`FOLLOW_REACH_C`), so a glide across a leap moves no level further.
   - `odd_db`: every odd harmonic from the 3rd weaker by this much.
   - `roughness`: `{"odd", "even", "from", "depth", "smooth_ms"}`, random amplitude modulation of
     those harmonics.

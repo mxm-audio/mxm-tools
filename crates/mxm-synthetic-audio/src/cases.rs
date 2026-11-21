@@ -1209,7 +1209,10 @@ pub fn render_line(
         follow: line_source.get("follow_db_per_100c").map(|slopes| {
             let slopes: Vec<f64> = slopes.as_arr().iter().filter_map(Json::as_f64).collect();
             let deviation: Vec<f64> = (0..n)
-                .map(|i| truth.drift[i] + truth.vibrato[i] + truth.transition[i])
+                .map(|i| {
+                    (truth.drift[i] + truth.vibrato[i] + truth.transition[i])
+                        .clamp(-FOLLOW_REACH_C, FOLLOW_REACH_C)
+                })
                 .collect();
             (slopes, deviation)
         }),
@@ -2012,6 +2015,11 @@ fn fmt_db(db: f64) -> String {
 pub const LISTING_HEADER: &str =
     "slug\tpath\tlist\tcase\trate\tkey_mask\trange\ttiers\tseconds\tnotes";
 
+/// How far from its note the pitch moves a `follow_db_per_100c` level, cents: a slope measured
+/// on a vibrato holds near its note, and a glide across a leap would otherwise move a harmonic
+/// by tens of dB (an octave at 6 dB per 100 c is 72).
+pub const FOLLOW_REACH_C: f64 = 300.0;
+
 pub fn write_listing(out: &Path, lines: &[String]) -> Result<()> {
     let path = out.join("listing.tsv");
     let new: Vec<&str> = lines.iter().filter_map(|l| l.split('\t').next()).collect();
@@ -2277,5 +2285,24 @@ mod tests {
         assert_eq!(slugs, ["kept", "made"]);
         assert!(text.contains("made\tl/made.wav\tl\tnew"));
         std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn a_glide_across_a_leap_moves_the_followed_levels_no_further_than_their_reach() {
+        // A glide from an octave below strays -1200 c: at -6 dB per 100 c, H4 would rise 72 dB.
+        let leap = r#"{"cases": [{"name": "c", "lines": [{"profile": "flat",
+            "source": {"harmonics_db": [0, 0, 0, 0], "follow_db_per_100c": [0, 0, 0, -6]},
+            "notes": [{"pitch": "G3", "length": 0.5},
+                      {"pitch": "G4", "length": 0.5, "in": {"kind": "glide", "ms": 200}}]}]}]}"#;
+        let still = r#"{"cases": [{"name": "c", "lines": [{"profile": "flat",
+            "source": {"harmonics_db": [0, 0, 0, 0]},
+            "notes": [{"pitch": "G3", "length": 0.5}, {"pitch": "G4", "length": 0.5}]}]}]}"#;
+        let gain = |text: &str| {
+            let made = make(&case(text), None, false, None).unwrap();
+            made.measured.get("gain_db").and_then(Json::as_f64).unwrap()
+        };
+        // Held to 300 c, H4 rises at most 18 dB: four harmonics' peak moves under 20 dB.
+        let moved = gain(still) - gain(leap);
+        assert!((0.0..20.0).contains(&moved), "the peak moved {moved} dB");
     }
 }
