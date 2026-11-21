@@ -66,6 +66,25 @@ A line has a `profile` and a `source`:
   A per-note value may be a number, `{"ramp": [from, to]}` across the note, or
   `{"points": [[s, value], …]}`.
 
+## The voice engine
+
+`"engine": "voice"` makes a line a voice: a glottal pulse (KLGLOTT88, Klatt and Klatt 1990) made
+period by period, through five formant resonators in cascade (Klatt 1980) and the lips. Its marks
+are the closures. The line takes:
+
+- `voice`: `bass`, `baritone`, `tenor` (a man's formants), `alto`, `mezzo`, `soprano` (a woman's),
+  `child`; `vowel`: `i`, `I`, `e`, `ae`, `a`, `o`, `U`, `u`, `uh`, `er` (Peterson and Barney's ten,
+  1952) or the nasals `m`, `n`; `singer: true` draws F3–F5 together near 3 kHz (the singer's
+  formant); `tune_f1: true` keeps F1 at or above 1.05 f0 (a soprano's formant tuning);
+  `formants` gives up to five `[centre, bandwidth]` outright.
+- Per note, `vowel`, and a diphthong: `vowel_to`, `vowel_at` (s into the note), `vowel_ms`.
+- `source`, per line or note: `open`, the open quotient (0.3 pressed to 0.9 breathy; 0.6),
+  `tilt_db` (a further tilt, dB at 3 kHz), `aspiration_db` (against the voiced flow; −35),
+  `shimmer_db` (each period's level, RMS dB); `every_other_period_db` and `jitter` as for any line.
+
+The truth's F and B columns are the formants sounded, block by block, and `hnr_db` the
+aspiration's level turned round.
+
 ## Notes and their f0
 
 A note: `pitch` (MIDI or a name, `Bb3`), `length` s, and `at` s or `gap` s after the one before

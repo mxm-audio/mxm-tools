@@ -15,6 +15,7 @@ pub mod reverb;
 pub mod sets;
 pub mod strings;
 pub mod truth;
+pub mod voice;
 pub mod vst;
 
 /// What wrote a file, for its sidecar.

@@ -22,6 +22,7 @@ for. **It ships nothing into a plugin.** The measurements behind its rules are i
 | `src/preset.rs` | String Studio VS-3's factory packs read, and a preset written into a saved state |
 | `src/strings.rs` | The String Studio engine: voicings, the per-note tuning, the dry settings |
 | `src/additive.rs` | The additive engine: instrument profiles and the renderer |
+| `src/voice.rs` | The voice engine: a KLGLOTT88 glottal pulse made period by period, aspiration, a five-formant cascade and the lips; Peterson and Barney's vowels by voice |
 | `src/measure.rs` | Readings of a rendered String Studio note: steady pitch, harmonic levels and share, level, settling |
 | `src/dsp.rs`, `src/reverb.rs` | Seeded noise, filters, convolution; set 9's room |
 | `src/truth.rs`, `src/json.rs` | Cases, files, the URMP-format truth and the sidecar; JSON read and written |

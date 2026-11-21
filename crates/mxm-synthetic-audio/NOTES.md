@@ -147,3 +147,16 @@ stems. Nothing in it names a tool: a scorer composes what it expects from the pa
   the 1st harmonic scatters them. A recorded voice's harmonic levels and their slopes with its
   vibrato, read from a harmonic analysis, are rendered back within 0.1 dB and 0.1 dB per 100 c
   with no scatter; a scatter depth of 0.5 over 30 ms spreads them 10–14 dB.
+
+## The voice engine (2026-11-21)
+
+A glottal pulse (KLGLOTT88) made four times over and decimated, aspiration that follows the glottal
+opening, five resonators in cascade and the lips (`voice.rs`), so a vowel can move inside a note
+and every period is its own; each period's closure is its mark. Checked: the closures fall a
+period apart and the waveform repeats there (`the_closures_are_a_period_apart`); /i/'s second
+formant lifts the harmonic near 2.3 kHz ten times over /u/'s (`a_vowels_formants_shape_its_harmonics`);
+a case's diphthong glides its truth's formants and re-renders bit for bit
+(`a_voice_line_sings_its_vowels`). Drawn on contact sheets, /a/, /i/ and /u/ at A2, A3 and E4
+put their energy where their formants are, a long open phase strengthens the fundamental and
+aspiration fills between the harmonics as it rises. Its limit: above the fifth formant (about
+5 kHz) almost nothing sounds, darker than a singer; a higher-pole correction is the next step.

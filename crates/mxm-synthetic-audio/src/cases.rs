@@ -18,6 +18,7 @@ use crate::additive::{self, Line, Profile, Roughness};
 use crate::dsp::{Biquad, Rng, db_to_gain, gain_to_db, slow_noise, white};
 use crate::json::{Json, obj};
 use crate::sets::{midi_hz, seed_of};
+use crate::voice;
 use crate::vst::Result;
 use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
@@ -478,7 +479,14 @@ pub struct RenderedLine {
     pub sub_marks: Vec<f64>,
     /// The tone's RMS at full amplitude, for levels set against it.
     pub reference_rms: f64,
+    /// The voice engine's formants every `FORMANT_BLOCK` samples, as sounded (moved by the ratio in
+    /// a re-render that moves them), and its harmonics-to-aspiration ratio per sample, dB.
+    pub formant_blocks: Option<Vec<voice::Formants>>,
+    pub hnr_db: Option<Vec<f64>>,
 }
+
+/// The voice engine's formants are kept every this many samples.
+const FORMANT_BLOCK: usize = 16;
 
 struct NoteAt {
     index: usize,
@@ -645,6 +653,25 @@ pub fn render_line(
     let mut sub_db = vec![f64::NEG_INFINITY; n];
     let mut weaker_db = vec![0.0; n];
     let mut formant_segments: Vec<(usize, Vec<(f64, f64)>)> = Vec::new();
+    // The voice engine's: its voice, each note's vowel (formants every block), its source.
+    let engine_voice = spec.get("engine").and_then(Json::as_str) == Some("voice");
+    let voice_kind = spec
+        .get("voice")
+        .and_then(Json::as_str)
+        .and_then(voice::Voice::named)
+        .unwrap_or(voice::Voice::Man);
+    let line_vowel = spec
+        .get("vowel")
+        .and_then(Json::as_str)
+        .unwrap_or("a")
+        .to_owned();
+    let default_set =
+        voice::vowel(&line_vowel, voice_kind).ok_or_else(|| format!("no vowel {line_vowel:?}"))?;
+    let mut blocks: Vec<voice::Formants> = vec![default_set; n / FORMANT_BLOCK + 1];
+    let mut open = vec![0.6; n];
+    let mut voice_tilt = vec![0.0; n];
+    let mut aspiration = vec![-35.0; n];
+    let mut shimmer_db = 0.0f64;
     let mut rough_depth = vec![0.0; n];
     let mut relatives: Vec<(usize, usize, Vec<f64>)> = Vec::new();
     let mut bright = vec![num(&line_source, "brightness", 0.6); n];
@@ -789,6 +816,71 @@ pub fn render_line(
             .and_then(|r| r.get("depth"))
             .and_then(Curve::of);
         let bright_curve = source.get("brightness").and_then(Curve::of);
+        let open_curve = source.get("open").and_then(Curve::of);
+        let voice_tilt_curve = source.get("tilt_db").and_then(Curve::of);
+        let aspiration_curve = source.get("aspiration_db").and_then(Curve::of);
+        if let Some(x) = source.get("shimmer_db").and_then(Json::as_f64) {
+            shimmer_db = x;
+        }
+        if engine_voice {
+            let name = n_json
+                .get("vowel")
+                .and_then(Json::as_str)
+                .unwrap_or(&line_vowel)
+                .to_owned();
+            let from =
+                voice::vowel(&name, voice_kind).ok_or_else(|| format!("no vowel {name:?}"))?;
+            let to = match n_json.get("vowel_to").and_then(Json::as_str) {
+                Some(v) => voice::vowel(v, voice_kind).ok_or_else(|| format!("no vowel {v:?}"))?,
+                None => from,
+            };
+            let given: Option<voice::Formants> = n_json
+                .get("formants")
+                .or_else(|| spec.get("formants"))
+                .map(|f| {
+                    let mut set = from;
+                    for (k, p) in f.as_arr().iter().enumerate().take(5) {
+                        if let (Some(c), Some(b)) = (
+                            p.as_arr().first().and_then(Json::as_f64),
+                            p.as_arr().get(1).and_then(Json::as_f64),
+                        ) {
+                            set[k] = (c, b);
+                        }
+                    }
+                    set
+                });
+            let at = num(n_json, "vowel_at", 0.0);
+            let glide = num(n_json, "vowel_ms", 150.0) / 1000.0;
+            let singer = spec.get("singer").and_then(Json::as_bool).unwrap_or(false);
+            let tune_f1 = spec.get("tune_f1").and_then(Json::as_bool).unwrap_or(false);
+            let midi_here = midi_of(n_json.get("pitch").expect("checked"))?;
+            for blk in a / FORMANT_BLOCK..=(b / FORMANT_BLOCK).min(blocks.len() - 1) {
+                let t = (blk * FORMANT_BLOCK).saturating_sub(a) as f64 / rate;
+                let u = ((t - at) / glide.max(1e-6)).clamp(0.0, 1.0);
+                let mut set = given.unwrap_or(from);
+                if given.is_none() {
+                    for k in 0..5 {
+                        set[k].0 = from[k].0 + (to[k].0 - from[k].0) * shape(u, false);
+                        set[k].1 = from[k].1 + (to[k].1 - from[k].1) * shape(u, false);
+                    }
+                }
+                if singer {
+                    // The singer's formant: F3 to F5 drawn together near 3 kHz (Sundberg 1987).
+                    let base = match voice_kind {
+                        voice::Voice::Man => 2600.0,
+                        voice::Voice::Woman => 2900.0,
+                        voice::Voice::Child => 3200.0,
+                    };
+                    set[2].0 = base;
+                    set[3].0 = base * 1.12;
+                    set[4].0 = base * 1.25;
+                }
+                if tune_f1 {
+                    set[0].0 = set[0].0.max(1.05 * midi_hz(midi_here));
+                }
+                blocks[blk] = set;
+            }
+        }
         let noise_on = num(&source, "noise", 1.0);
         for (h, to, _) in &rel {
             if !relatives.iter().any(|(rh, rt, _)| rh == h && rt == to) {
@@ -929,6 +1021,15 @@ pub fn render_line(
             }
             if let Some(c) = &bright_curve {
                 bright[i] = c.at(t, len);
+            }
+            if let Some(c) = &open_curve {
+                open[i] = c.at(t, len);
+            }
+            if let Some(c) = &voice_tilt_curve {
+                voice_tilt[i] = c.at(t, len);
+            }
+            if let Some(c) = &aspiration_curve {
+                aspiration[i] = c.at(t, len);
             }
             for (h, to, c) in &rel {
                 if let Some((_, _, v)) =
@@ -1114,7 +1215,49 @@ pub fn render_line(
         }),
     };
     let mut rng = Rng::stream(seed, stream);
-    let mut parts = additive::render_parts(&profile, &line, rate, &mut rng);
+    let mut formant_blocks = None;
+    let mut hnr_db = None;
+    let mut parts = if engine_voice {
+        // A re-render that moves the formants moves them by the f0's ratio, block by block.
+        if let Some(scale) = &line.formant_scale {
+            for (blk, set) in blocks.iter_mut().enumerate() {
+                let r = scale[(blk * FORMANT_BLOCK).min(n - 1)];
+                for f in set.iter_mut() {
+                    f.0 *= r;
+                }
+            }
+        }
+        let mut shimmer_rng = Rng::stream(seed, &format!("{stream} shimmer"));
+        let periods = (line.hz.iter().sum::<f64>() / rate) as usize + 2;
+        let gains: Vec<f64> = (0..periods)
+            .map(|_| db_to_gain(shimmer_db * shimmer_rng.normal()))
+            .collect();
+        let formants = |i: usize| blocks[(i / FORMANT_BLOCK).min(blocks.len() - 1)];
+        let period_gain = |k: usize| gains.get(k).copied().unwrap_or(1.0);
+        let voiced = voice::render(
+            &voice::VoiceLine {
+                hz: &line.hz,
+                amp: &line.amp,
+                open: &open,
+                tilt_db: &voice_tilt,
+                aspiration_db: &aspiration,
+                formants: &formants,
+                period_gain: &period_gain,
+            },
+            rate,
+            &mut rng,
+        );
+        formant_blocks = Some(blocks.clone());
+        hnr_db = Some(aspiration.iter().map(|a| -a).collect());
+        additive::Parts {
+            tone: voiced.tone,
+            noise: voiced.noise,
+            marks: voiced.marks,
+            sub_marks: Vec::new(),
+        }
+    } else {
+        additive::render_parts(&profile, &line, rate, &mut rng)
+    };
     // Period doubling in time: every other period of the tone weaker by `every_other_period_db`,
     // switched at the period marks over a twentieth of a period. Its doubled period's marks are
     // every second mark.
@@ -1229,6 +1372,8 @@ pub fn render_line(
         marks: parts.marks,
         sub_marks: parts.sub_marks,
         reference_rms,
+        formant_blocks,
+        hnr_db,
     })
 }
 
@@ -1665,6 +1810,9 @@ pub fn write(out: &Path, case: &Expanded, made: &Made, generator: &str) -> Resul
     // The formants at a sample: the line's cascade where it has one (centre, bandwidth), else the
     // profile's resonances (centre, a Gaussian bump's width as its full width at half power).
     let formants_at = |i: usize| -> Vec<(f64, f64)> {
+        if let Some(blocks) = &lead.formant_blocks {
+            return blocks[(i / FORMANT_BLOCK).min(blocks.len() - 1)][..4].to_vec();
+        }
         if let Some(segments) = &lead.line.formants {
             return segments
                 .iter()
@@ -1741,7 +1889,10 @@ pub fn write(out: &Path, case: &Expanded, made: &Made, generator: &str) -> Resul
             "{t:.3}\t{f0:.4}\t{note:.2}\t{voicing}\t{off:.2}\t{dr:.3}\t{vib:.3}\t{jit:.3}\t{tr:.3}\t{}\t{}\t{}",
             fmt_db(amp_db),
             if voiced {
-                fmt_db(-lead.profile.noise_db)
+                match &lead.hnr_db {
+                    Some(h) => fmt_db(h[i]),
+                    None => fmt_db(-lead.profile.noise_db),
+                }
             } else {
                 "-".into()
             },
@@ -2026,6 +2177,34 @@ mod tests {
             .find(|(h, to, _)| *h == 1 && *to == 2)
             .unwrap();
         assert_eq!((held.2[1000], held.2[30_000]), (-30.0, -30.0));
+    }
+
+    /// A voice line sings its vowels: the truth's formants are the vowel's and glide to the next,
+    /// its marks are its closures a period apart, and it repeats on its own f0 bit for bit.
+    #[test]
+    fn a_voice_line_sings_its_vowels() {
+        let c = case(
+            r#"{"cases": [{"name": "c", "lines": [{"engine": "voice", "voice": "tenor", "vowel": "a",
+                "notes": [{"pitch": "A3", "length": 0.6},
+                          {"pitch": "A3", "length": 0.6, "vowel": "a", "vowel_to": "i", "vowel_at": 0.1, "vowel_ms": 200}]}]}]}"#,
+        );
+        let made = make(&c, None, false, None).unwrap();
+        let blocks = made.lead.formant_blocks.as_ref().unwrap();
+        let at = |s: f64| blocks[(s * 48_000.0) as usize / FORMANT_BLOCK];
+        assert_eq!(at(0.3)[1].0, 1090.0);
+        assert_eq!(at(1.1)[1].0, 2290.0);
+        assert!(at(0.8)[1].0 > 1090.0 && at(0.8)[1].0 < 2290.0);
+        let gaps: Vec<f64> = made.lead.marks.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            gaps[10..40]
+                .iter()
+                .all(|g| (g - 48_000.0 / 220.0).abs() < 0.05)
+        );
+        let own = made.lead.line.hz.clone();
+        assert_eq!(
+            made.mix,
+            make(&c, Some(&own), false, Some(made.gain)).unwrap().mix
+        );
     }
 
     #[test]
