@@ -253,7 +253,8 @@ impl Json {
         }
     }
 
-    /// `patch` laid over `self`: objects merge key by key, anything else is replaced.
+    /// `patch` laid over `self`: objects merge key by key, null leaves the value, anything else
+    /// replaces it.
     pub fn merged(&self, patch: &Json) -> Json {
         match (self, patch) {
             (Json::Obj(base), Json::Obj(over)) => {
@@ -267,6 +268,9 @@ impl Json {
                 }
                 Json::Obj(pairs)
             }
+            // A missing patch leaves the value as it is (a note with no source of its own keeps
+            // its line's).
+            (base, Json::Null) => base.clone(),
             (_, patch) => patch.clone(),
         }
     }

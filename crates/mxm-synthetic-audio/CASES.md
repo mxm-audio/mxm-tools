@@ -23,7 +23,8 @@ a case is measured by a pitch tool: the truth is what the sound was made from.
 - `variants` makes one case per patch, named `<name>-<key>`. `sweep` makes one per value, axis by
   axis: an object `{"<path>": [values]}`, or a list `[{"path", "label", "values"}]`. A path is
   dotted keys and array indices; `*` stands for every item (`lines.0.notes.*.gap`). Its case is
-  named `<name>-<label><value>` (`-` written `m`, `.` written `p`).
+  named `<name>-<label><value>` (`-` written `m`, `.` written `p`; a list, an object or null by its
+  place among the values, from 1).
 - `rates`: copies rendered at each further rate, never resampled (`-44k`, `-96k`).
 - `tiers`: the tiers a case belongs to (`["smoke", "edge"]`; `edge` when none), chosen with `--tier`.
 - `key`: `"C major"`, `"G minor"`, `"A dorian"`, `"F# pentatonic"`, `"chromatic"`, … or a list of
@@ -49,6 +50,11 @@ A line has a `profile` and a `source`:
   - `harmonics_db`: each harmonic's level given outright, from the 1st (silent past the list).
   - `h1_re_h2_db`, `h3_re_h2_db`, `relative: [{"harmonic", "to", "db"}]`: a harmonic held at a
     level against another, whatever the envelope does at that pitch.
+  - `formants`: `[[centre Hz, bandwidth Hz], …]`, a cascade of resonators (Klatt 1980) in place of
+    the profile's resonances, per line or per note; a harmonic the vibrato sweeps across a narrow
+    one rises and falls with it. The truth's F and B columns are these.
+  - `follow_db_per_100c`: each harmonic's level, from the 1st, moving this many dB per 100 c the
+    pitch strays from its note (drift, vibrato, transitions), as a measured voice's do.
   - `odd_db`: every odd harmonic from the 3rd weaker by this much.
   - `roughness`: `{"odd", "even", "from", "depth", "smooth_ms"}`, random amplitude modulation of
     those harmonics.

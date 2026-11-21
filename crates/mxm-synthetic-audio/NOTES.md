@@ -137,3 +137,13 @@ stems. Nothing in it names a tool: a scorer composes what it expects from the pa
   lists' fault, not the scorer's.
 - **Rendering is quick**: 356 short cases (about 12 minutes of audio, truth and stems) in 4 s
   on 16 threads.
+- **A merge with nothing kept nothing** (fixed the same day): a note without a source of its own
+  took `line.merged(null)`, which replaced the line's source with null, so every line-level source
+  setting was lost in the first renders; checking a case's truth showed its formant columns empty.
+  Null in a patch now leaves the value (`a_lines_source_reaches_its_notes`).
+- **Voices measured, not guessed**: `formants` is a cascade of resonators with real bandwidths
+  (Klatt 1980), whose narrow peaks a vibrato sweeps harmonics across; `harmonics_db` gives the
+  levels outright, `follow_db_per_100c` moves each with the pitch's deviation, and `roughness` from
+  the 1st harmonic scatters them. A recorded voice's harmonic levels and their slopes with its
+  vibrato, read from a harmonic analysis, are rendered back within 0.1 dB and 0.1 dB per 100 c
+  with no scatter; a scatter depth of 0.5 over 30 ms spreads them 10–14 dB.

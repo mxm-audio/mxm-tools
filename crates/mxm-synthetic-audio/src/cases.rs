@@ -189,7 +189,7 @@ fn expand(name: &str, base: &Json) -> Result<Vec<Item>> {
         for (path, label, values) in axes {
             let mut next = Vec::new();
             for (n, s, axes) in &items {
-                for v in &values {
+                for (k, v) in values.iter().enumerate() {
                     let mut s = s.clone();
                     set_all(&mut s, &path, v).map_err(|e| format!("{name}: {path}: {e}"))?;
                     let mut axes = axes.clone();
@@ -201,7 +201,12 @@ fn expand(name: &str, base: &Json) -> Result<Vec<Item>> {
                         },
                         v.clone(),
                     ));
-                    next.push((format!("{n}-{label}{}", value_tag(v)), s, axes));
+                    // A list, an object or null is named by its place among the values, from 1.
+                    let tag = match v {
+                        Json::Arr(_) | Json::Obj(_) | Json::Null => format!("{}", k + 1),
+                        _ => value_tag(v),
+                    };
+                    next.push((format!("{n}-{label}{tag}"), s, axes));
                 }
             }
             items = next;
@@ -639,6 +644,7 @@ pub fn render_line(
     let line_source = spec.get("source").cloned().unwrap_or(Json::Null);
     let mut sub_db = vec![f64::NEG_INFINITY; n];
     let mut weaker_db = vec![0.0; n];
+    let mut formant_segments: Vec<(usize, Vec<(f64, f64)>)> = Vec::new();
     let mut rough_depth = vec![0.0; n];
     let mut relatives: Vec<(usize, usize, Vec<f64>)> = Vec::new();
     let mut bright = vec![num(&line_source, "brightness", 0.6); n];
@@ -744,6 +750,16 @@ pub fn render_line(
             jitter_corr = num(j, "corr", 0.0);
         }
         // Source values per sample.
+        if let Some(f) = source.get("formants") {
+            let pairs: Vec<(f64, f64)> = f
+                .as_arr()
+                .iter()
+                .filter_map(|p| Some((p.as_arr().first()?.as_f64()?, p.as_arr().get(1)?.as_f64()?)))
+                .collect();
+            if !pairs.is_empty() {
+                formant_segments.push((a, pairs));
+            }
+        }
         let sub_curve = source.get("sub_db").and_then(Curve::of);
         let weaker_curve = source.get("every_other_period_db").and_then(Curve::of);
         let rel: Vec<(usize, usize, Curve)> = {
@@ -1088,6 +1104,14 @@ pub fn render_line(
         sub_db: sub_db.iter().any(|v| v.is_finite()).then_some(sub_db),
         roughness,
         formant_scale,
+        formants: (!formant_segments.is_empty()).then_some(formant_segments),
+        follow: line_source.get("follow_db_per_100c").map(|slopes| {
+            let slopes: Vec<f64> = slopes.as_arr().iter().filter_map(Json::as_f64).collect();
+            let deviation: Vec<f64> = (0..n)
+                .map(|i| truth.drift[i] + truth.vibrato[i] + truth.transition[i])
+                .collect();
+            (slopes, deviation)
+        }),
     };
     let mut rng = Rng::stream(seed, stream);
     let mut parts = additive::render_parts(&profile, &line, rate, &mut rng);
@@ -1638,6 +1662,26 @@ pub fn write(out: &Path, case: &Expanded, made: &Made, generator: &str) -> Resul
     // The dense truth, every millisecond of the file.
     let resonances: Vec<additive::Resonance> =
         lead.profile.resonances.iter().take(4).copied().collect();
+    // The formants at a sample: the line's cascade where it has one (centre, bandwidth), else the
+    // profile's resonances (centre, a Gaussian bump's width as its full width at half power).
+    let formants_at = |i: usize| -> Vec<(f64, f64)> {
+        if let Some(segments) = &lead.line.formants {
+            return segments
+                .iter()
+                .rev()
+                .find(|(from, _)| *from <= i)
+                .or(segments.first())
+                .map(|(_, f)| f.iter().take(4).copied().collect())
+                .unwrap_or_default();
+        }
+        resonances
+            .iter()
+            .map(|res| {
+                let half = 2f64.powf(res.1 * 0.8326);
+                (res.0, res.0 * (half - 1.0 / half))
+            })
+            .collect()
+    };
     let mut text = String::from(
         "t_s\tf0_hz\tnote_midi\tvoicing\toffset_c\tdrift_c\tvibrato_c\tjitter_c\ttransition_c\tamp_db\thnr_db\tsub_db\tF1_hz\tF2_hz\tF3_hz\tF4_hz\tB1_hz\tB2_hz\tB3_hz\tB4_hz\n",
     );
@@ -1703,20 +1747,19 @@ pub fn write(out: &Path, case: &Expanded, made: &Made, generator: &str) -> Resul
             },
             fmt_db(sub)
         );
+        let set = formants_at(i.min(lead.truth.amp.len().saturating_sub(1)));
         for k in 0..4 {
-            match resonances.get(k) {
-                Some(res) => {
-                    let _ = write!(text, "\t{:.1}", res.0 * scale);
+            match set.get(k) {
+                Some(&(centre, _)) => {
+                    let _ = write!(text, "\t{:.1}", centre * scale);
                 }
                 None => text.push_str("\t-"),
             }
         }
         for k in 0..4 {
-            match resonances.get(k) {
-                // A Gaussian bump's width, `sigma` octaves, as its full width at half power, Hz.
-                Some(res) => {
-                    let half = 2f64.powf(res.1 * 0.8326);
-                    let _ = write!(text, "\t{:.1}", res.0 * scale * (half - 1.0 / half));
+            match set.get(k) {
+                Some(&(_, bandwidth)) => {
+                    let _ = write!(text, "\t{:.1}", bandwidth * scale);
                 }
                 None => text.push_str("\t-"),
             }
@@ -1958,6 +2001,31 @@ mod tests {
             let sum: f64 = a.stems.iter().map(|(_, s)| s[i]).sum();
             assert!((sum - a.mix[i]).abs() < 1e-12);
         }
+    }
+
+    /// A line's source reaches every note without one of its own: its held levels, its period
+    /// doubling, its formants (the first lists lost them all to a merge with nothing).
+    #[test]
+    fn a_lines_source_reaches_its_notes() {
+        let c = case(
+            r#"{"cases": [{"name": "c", "lines": [{"profile": "flat", "source": {
+                "h1_re_h2_db": -30, "sub_db": -12, "formants": [[800, 60], [1600, 80]]},
+                "notes": [{"pitch": "G4", "length": 0.5}, {"pitch": "A4", "length": 0.5}]}]}]}"#,
+        );
+        let made = make(&c, None, false, None).unwrap();
+        let line = &made.lead.line;
+        assert!(line.formants.as_ref().is_some_and(|f| f.len() == 2));
+        assert!(
+            line.sub_db
+                .as_ref()
+                .is_some_and(|s| s[1000].is_finite() && s[30_000].is_finite())
+        );
+        let held = line
+            .relative
+            .iter()
+            .find(|(h, to, _)| *h == 1 && *to == 2)
+            .unwrap();
+        assert_eq!((held.2[1000], held.2[30_000]), (-30.0, -30.0));
     }
 
     #[test]

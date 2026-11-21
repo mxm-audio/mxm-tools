@@ -354,6 +354,31 @@ pub struct Line {
     /// The envelope stretched by this factor, per sample (1 where the formants stay where they
     /// are): a tone re-rendered at another f0 with its formants moved by the ratio.
     pub formant_scale: Option<Vec<f64>>,
+    /// Formants as a cascade of resonators, `(centre Hz, bandwidth Hz)`, from a sample on (each
+    /// pair until the next): when given they take the place of the profile's resonances.
+    pub formants: Option<Vec<FormantSegment>>,
+    /// Harmonic levels that follow the pitch: each harmonic's dB per 100 cents (from the 1st), and
+    /// the pitch's deviation from its note per sample, cents (a vibrato sweeping harmonics across
+    /// a voice's resonances, as a measured voice's levels move with its pitch).
+    pub follow: Option<(Vec<f64>, Vec<f64>)>,
+}
+
+/// Formants `(centre Hz, bandwidth Hz)` from a sample on, until the next segment.
+pub type FormantSegment = (usize, Vec<(f64, f64)>);
+
+/// A cascade of second-order resonators' magnitude at `f` Hz, dB, each 0 dB at 0 Hz: the vocal
+/// tract's transfer function as a formant synthesiser's cascade branch makes it (D. H. Klatt,
+/// *Software for a cascade/parallel formant synthesizer*, JASA 67(3), 1980).
+pub fn cascade_db(f: f64, formants: &[(f64, f64)]) -> f64 {
+    formants
+        .iter()
+        .map(|&(centre, bandwidth)| {
+            let c2 = centre * centre;
+            let re = c2 - f * f;
+            let im = bandwidth * f;
+            20.0 * (c2 / (re * re + im * im).sqrt().max(1e-12)).log10()
+        })
+        .sum()
 }
 
 /// Which harmonics a rough voice's modulation reaches, how deep it is per sample (0 to 1), and
@@ -394,6 +419,8 @@ impl Line {
             sub_db: None,
             roughness: None,
             formant_scale: None,
+            formants: None,
+            follow: None,
         };
         for i in 0..n {
             let (hz, amp, noise, bright) = f(i as f64 / rate);
@@ -506,12 +533,26 @@ pub fn render_parts(profile: &Profile, line: &Line, rate: f64, rng: &mut Rng) ->
             .formant_scale
             .as_ref()
             .map_or(1.0, |s| s[start].max(1e-3));
-        let envelope = |f: f64, f0: f64| {
-            if scale == 1.0 {
-                profile.envelope_db(f, f0, bright)
-            } else {
-                profile.envelope_db(f / scale, f0 / scale, bright)
+        let cascade: Option<&[(f64, f64)]> = line.formants.as_ref().and_then(|segments| {
+            segments
+                .iter()
+                .rev()
+                .find(|(from, _)| *from <= start)
+                .or(segments.first())
+                .map(|(_, f)| f.as_slice())
+        });
+        let envelope = |f: f64, f0: f64| match cascade {
+            Some(formants) => {
+                let knee = profile.rolloff_hz * (1.0 + bright);
+                let rolloff = if f > knee {
+                    profile.rolloff_db_oct * (f / knee).log2()
+                } else {
+                    0.0
+                };
+                cascade_db(f / scale, formants) - rolloff
             }
+            None if scale == 1.0 => profile.envelope_db(f, f0, bright),
+            None => profile.envelope_db(f / scale, f0 / scale, bright),
         };
         let partials = |f0: f64| -> Vec<f64> {
             let mut db = vec![f64::NEG_INFINITY; harmonics];
@@ -535,6 +576,14 @@ pub fn render_parts(profile: &Profile, line: &Line, rate: f64, rng: &mut Rng) ->
                 db[k - 1] = level;
                 // A partial near the guard fades out rather than stopping.
                 fade[k - 1] = ((nyquist_guard - f) / (0.05 * rate)).clamp(0.0, 1.0);
+            }
+            if let Some((slopes, deviation)) = &line.follow {
+                let d = deviation[start] / 100.0;
+                for (k, slope) in slopes.iter().enumerate().take(harmonics) {
+                    if db[k].is_finite() {
+                        db[k] += slope * d;
+                    }
+                }
             }
             for (h, reference, held) in &line.relative {
                 let v = held[start];
