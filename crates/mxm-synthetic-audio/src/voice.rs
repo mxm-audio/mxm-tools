@@ -151,8 +151,9 @@ pub struct VoiceLine<'a> {
     pub aspiration_db: &'a [f64],
     /// Each sample's formants.
     pub formants: &'a dyn Fn(usize) -> Formants,
-    /// Each period's gain by its index, from 0 (shimmer, period doubling).
-    pub period_gain: &'a dyn Fn(usize) -> f64,
+    /// Each glottal pulse's gain by its period's index, from 0, and the sample its period starts
+    /// at (shimmer; every other pulse weaker).
+    pub period_gain: &'a dyn Fn(usize, usize) -> f64,
 }
 
 /// The voice's parts: the voiced tone, its aspiration (both through the tract), and each
@@ -225,11 +226,11 @@ pub fn render(line: &VoiceLine, rate: f64, rng: &mut Rng) -> VoiceParts {
     let mut opening = vec![0.0; n];
     let mut marks = Vec::new();
     let mut phase = 0.0f64;
-    let mut period = 0usize;
+    let (mut period, mut start) = (0usize, 0usize);
     for i in 0..n {
         let f0 = line.hz[i].max(1.0);
         let oq = line.open[i].clamp(0.05, 0.98);
-        let gain = (line.period_gain)(period);
+        let gain = (line.period_gain)(period, start);
         let mut last = 0.0;
         let mut open_share = 0.0;
         for k in 0..OVERSAMPLE {
@@ -243,6 +244,7 @@ pub fn render(line: &VoiceLine, rate: f64, rng: &mut Rng) -> VoiceParts {
             if phase >= 1.0 {
                 phase -= 1.0;
                 period += 1;
+                start = i;
             }
             let u = if phase < oq {
                 let x = phase / oq;
@@ -332,7 +334,7 @@ mod tests {
         let asp = vec![f64::NEG_INFINITY; n];
         let set = vowel(vowel_name, voice).unwrap();
         let formants = move |_| set;
-        let gain = |_| 1.0;
+        let gain = |_, _| 1.0;
         let line = VoiceLine {
             hz: &hz,
             amp: &amp,

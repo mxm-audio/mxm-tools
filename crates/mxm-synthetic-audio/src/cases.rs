@@ -652,6 +652,7 @@ pub fn render_line(
     let line_source = spec.get("source").cloned().unwrap_or(Json::Null);
     let mut sub_db = vec![f64::NEG_INFINITY; n];
     let mut weaker_db = vec![0.0; n];
+    let mut pulse_weaker_db = vec![0.0; n];
     let mut formant_segments: Vec<(usize, Vec<(f64, f64)>)> = Vec::new();
     // The voice engine's: its voice, each note's vowel (formants every block), its source.
     let engine_voice = spec.get("engine").and_then(Json::as_str) == Some("voice");
@@ -789,6 +790,7 @@ pub fn render_line(
         }
         let sub_curve = source.get("sub_db").and_then(Curve::of);
         let weaker_curve = source.get("every_other_period_db").and_then(Curve::of);
+        let pulse_curve = source.get("every_other_pulse_db").and_then(Curve::of);
         let rel: Vec<(usize, usize, Curve)> = {
             let mut rel = Vec::new();
             if let Some(c) = source.get("h1_re_h2_db").and_then(Curve::of) {
@@ -1016,6 +1018,9 @@ pub fn render_line(
             if let Some(c) = &weaker_curve {
                 weaker_db[i] = c.at(t, len);
             }
+            if let Some(c) = &pulse_curve {
+                pulse_weaker_db[i] = c.at(t, len);
+            }
             if let Some(c) = &rough_curve {
                 rough_depth[i] = c.at(t, len);
             }
@@ -1236,7 +1241,17 @@ pub fn render_line(
             .map(|_| db_to_gain(shimmer_db * shimmer_rng.normal()))
             .collect();
         let formants = |i: usize| blocks[(i / FORMANT_BLOCK).min(blocks.len() - 1)];
-        let period_gain = |k: usize| gains.get(k).copied().unwrap_or(1.0);
+        // Every second glottal pulse weaker at the source (`every_other_pulse_db`), held for its
+        // period from where it starts, so the alternation rings through the tract into the next.
+        let period_gain = |k: usize, start: usize| {
+            let shimmer = gains.get(k).copied().unwrap_or(1.0);
+            let weaker = pulse_weaker_db[start.min(n - 1)];
+            if k % 2 == 1 && weaker != 0.0 {
+                shimmer * db_to_gain(-weaker.abs())
+            } else {
+                shimmer
+            }
+        };
         let voiced = voice::render(
             &voice::VoiceLine {
                 hz: &line.hz,
@@ -1252,11 +1267,33 @@ pub fn render_line(
         );
         formant_blocks = Some(blocks.clone());
         hnr_db = Some(aspiration.iter().map(|a| -a).collect());
+        // The doubled period's marks: each strong pulse's closure where the pulses alternate.
+        let sub_marks: Vec<f64> = voiced
+            .marks
+            .iter()
+            .enumerate()
+            .filter(|&(k, &m)| {
+                k % 2 == 0 && pulse_weaker_db[(m.max(0.0) as usize).min(n - 1)] != 0.0
+            })
+            .map(|(_, &m)| m)
+            .collect();
+        if !sub_marks.is_empty() {
+            truth.events.push(obj(vec![
+                ("kind", "every_other_pulse_weaker".into()),
+                (
+                    "max_db",
+                    pulse_weaker_db
+                        .iter()
+                        .fold(0.0f64, |m, d| m.max(d.abs()))
+                        .into(),
+                ),
+            ]));
+        }
         additive::Parts {
             tone: voiced.tone,
             noise: voiced.noise,
             marks: voiced.marks,
-            sub_marks: Vec::new(),
+            sub_marks,
         }
     } else {
         additive::render_parts(&profile, &line, rate, &mut rng)
@@ -2304,5 +2341,75 @@ mod tests {
         // Held to 300 c, H4 rises at most 18 dB: four harmonics' peak moves under 20 dB.
         let moved = gain(still) - gain(leap);
         assert!((0.0..20.0).contains(&moved), "the peak moved {moved} dB");
+    }
+
+    /// Every other glottal pulse weaker, at the source: the waveform repeats after two periods and
+    /// not after one, and, unlike every other period weakened in the waveform, one period is no
+    /// scaled copy of the last, the tract ringing each pulse into the next; the truth marks every
+    /// second closure as the doubled period's.
+    #[test]
+    fn a_weaker_pulse_rings_into_the_next_period() {
+        let voice = |source: &str| {
+            format!(
+                r#"{{"cases": [{{"name": "c", "lines": [{{"engine": "voice", "voice": "tenor",
+                "vowel": "a", "source": {{{source}}}, "notes": [{{"pitch": "G4", "length": 1.0}}]}}]}}]}}"#
+            )
+        };
+        let made = |source: &str| make(&case(&voice(source)), None, false, None).unwrap();
+        // One period after another, plain and with the level free: the normalised squared
+        // difference, and one less the correlation.
+        let apart = |m: &Made, lag: usize| {
+            let x = &m.lead.tone[12_000..24_000];
+            let (mut d, mut e, mut c, mut ea, mut eb) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for i in 0..x.len() - lag {
+                let (a, b) = (x[i], x[i + lag]);
+                d += (a - b) * (a - b);
+                e += a * a + b * b;
+                c += a * b;
+                ea += a * a;
+                eb += b * b;
+            }
+            (d / e, 1.0 - c / (ea * eb).sqrt())
+        };
+        let period = (48_000.0 / 392.0f64).round() as usize;
+        let plain = made("");
+        let pulse = made(r#""every_other_pulse_db": 6"#);
+        let waveform = made(r#""every_other_period_db": 6"#);
+        let (one, _) = apart(&pulse, period);
+        let (two, _) = apart(&pulse, 2 * period);
+        let (still, _) = apart(&plain, period);
+        assert!(
+            one > 0.05 && two < 0.01 && still < 0.01,
+            "{one} {two} {still}"
+        );
+        // One period from a closure against the next: the share of their difference a change of
+        // level cannot explain. The waveform weakened at the marks is a scaled copy there.
+        let share = |m: &Made| {
+            let (mut plain_sum, mut free_sum) = (0.0, 0.0);
+            let marks = m.lead.marks.iter().map(|&x| x.round() as usize);
+            for at in marks.filter(|&x| (12_000..24_000).contains(&x)) {
+                let (a, b) = (
+                    &m.lead.tone[at..at + period],
+                    &m.lead.tone[at + period..at + 2 * period],
+                );
+                let (ea, eb): (f64, f64) =
+                    (a.iter().map(|v| v * v).sum(), b.iter().map(|v| v * v).sum());
+                let c: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+                plain_sum += (ea + eb - 2.0 * c) / (ea + eb);
+                free_sum += 1.0 - c / (ea * eb).sqrt();
+            }
+            free_sum / plain_sum
+        };
+        let (rings, scaled) = (share(&pulse), share(&waveform));
+        assert!(rings > 4.0 * scaled, "{rings} {scaled}");
+        let marks = pulse.lead.marks.len() as f64;
+        let doubled = pulse.lead.sub_marks.len() as f64;
+        assert!((doubled - marks / 2.0).abs() <= 2.0, "{doubled} of {marks}");
+        assert!(
+            pulse
+                .events
+                .iter()
+                .any(|e| e.get("kind").and_then(Json::as_str) == Some("every_other_pulse_weaker"))
+        );
     }
 }

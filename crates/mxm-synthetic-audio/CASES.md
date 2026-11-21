@@ -60,7 +60,10 @@ A line has a `profile` and a `source`:
   - `roughness`: `{"odd", "even", "from", "depth", "smooth_ms"}`, random amplitude modulation of
     those harmonics.
   - `sub_db`: a series at the half-integer multiples of f0, against the harmonics beside it.
-  - `every_other_period_db`: period doubling in time, every second period this much weaker.
+  - `every_other_period_db`: period doubling in the waveform, every second period this much
+    weaker, switched at the period marks over a twentieth of a period: one period is the last
+    one scaled, and each switch adds a little energy far above f0 (16 f0 and up). A voice's own
+    doubling is the voice engine's `every_other_pulse_db`.
   - `noise_db` (the profile's noise against the tone), `noise` (0 to 1), `brightness`,
     `inharmonicity`, `shimmer_db`, `tilt_db`, `attack_ms`, `release_ms`.
 
@@ -81,7 +84,10 @@ are the closures. The line takes:
 - Per note, `vowel`, and a diphthong: `vowel_to`, `vowel_at` (s into the note), `vowel_ms`.
 - `source`, per line or note: `open`, the open quotient (0.3 pressed to 0.9 breathy; 0.6),
   `tilt_db` (a further tilt, dB at 3 kHz), `aspiration_db` (against the voiced flow; −35),
-  `shimmer_db` (each period's level, RMS dB); `every_other_period_db` and `jitter` as for any line.
+  `shimmer_db` (each period's level, RMS dB), `every_other_pulse_db` (every second glottal pulse
+  this much weaker at the source, so the tract rings each pulse into the next period and no
+  period is a scaled copy of the last; the truth marks every second closure as the doubled
+  period's); `every_other_period_db` and `jitter` as for any line.
 
 The truth's F and B columns are the formants sounded, block by block, and `hnr_db` the
 aspiration's level turned round.
