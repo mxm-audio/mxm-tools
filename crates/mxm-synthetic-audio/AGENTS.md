@@ -8,8 +8,11 @@ Synthetic recordings with exact pitch ground truth, for newDAWn's pitch editor: 
 scored against them (the brief: the clean room's `synthetic-test-audio.md`, 2026-10-19). Nine sets
 (legato, wide-vibrato, hum, weak-fundamental, dynamics, re-entry, soft-attack, repeated, and
 reverb copies of 1, 4 and 5), each file with its notes, its f0 every 10 ms and a sidecar naming
-every note's case and parameters. **It ships nothing into a plugin.** The measurements behind its
-rules are in [NOTES.md](NOTES.md).
+every note's case and parameters; and **cases from case files** ([CASES.md](CASES.md), from
+2026-11-21), each case with everything the generator knows written beside it (truth v2: the f0 at
+1 ms split into its parts, period marks, voicing, events, stems) and made again on any f0 asked
+for. **It ships nothing into a plugin.** The measurements behind its rules are in
+[NOTES.md](NOTES.md).
 
 # Ownership
 
@@ -21,9 +24,10 @@ rules are in [NOTES.md](NOTES.md).
 | `src/additive.rs` | The additive engine: instrument profiles and the renderer |
 | `src/measure.rs` | Readings of a rendered String Studio note: steady pitch, harmonic levels and share, level, settling |
 | `src/dsp.rs`, `src/reverb.rs` | Seeded noise, filters, convolution; set 9's room |
-| `src/truth.rs`, `src/json.rs` | Cases, files, the URMP-format truth and the sidecar |
+| `src/truth.rs`, `src/json.rs` | Cases, files, the URMP-format truth and the sidecar; JSON read and written |
+| `src/cases.rs`, `CASES.md` | Case files: their format, expanded into cases (variants, sweeps, rates, tiers), lines built from their notes and the f0's parts, the mix, truth v2, the listing, the re-render |
 | `src/sets/` | One module per set: what each case plays |
-| `src/bin/synthetic-audio.rs` | `render`, and the commands for looking at the model (`params`, `text`, `state`, `preset`, `try`, `sweep`) |
+| `src/bin/synthetic-audio.rs` | `render`, `cases`, `rerender`, and the commands for looking at the model (`params`, `text`, `state`, `preset`, `try`, `sweep`) |
 
 # Local Contracts
 
@@ -32,6 +36,13 @@ rules are in [NOTES.md](NOTES.md).
   slugs `synth-<set>-<instrument>-<nn>`, a 44.1 kHz copy `-44k`, a room copy `-rt05|15|30`, and a
   `synthetic/listing.tsv`. All of it is local, git-ignored in newDAWn, and **never committed
   without the owner's say**.
+- **Case files belong to whoever renders them, never here** (2026-11-21): this repository is
+  public, and a list names its owner's settings and reasons. Here are only the generator and its
+  format, written from public research, with no consumer's names. `cases <out>` writes under the
+  folder it is given; the output stays local and uncommitted, as the sets' does.
+- **The generator encodes no corrector's law**: truth v2 gives the f0's parts (intended note,
+  offset, drift, vibrato, jitter, transition), and `rerender` makes a case again on whatever f0 a
+  scorer composes from them, every random stream the same (`own` gives the case bit for bit).
 - **No pitch tool in the chain.** Nothing shifts, stretches or corrects pitch. Only gain, linear
   filters (set 4's harmonic levels, set 6's bleed, set 9's room), a comb that cancels odd
   harmonics (set 4's even-only control) and added noise touch rendered audio.
@@ -57,6 +68,13 @@ rules are in [NOTES.md](NOTES.md).
   one is fixed by `copied` in the binary, by instrument and number.
 - **A set's parameters are named for what they set** (`h1_under_h2_db`, `dip_db`, …), and what was
   achieved is measured beside them (`measured_…`), so an error can be traced to a parameter.
+- **A case file may go past the sets' limits, on purpose and said so**: a level over full scale
+  (`level.over_full_scale`), clipping after the stems (the clean mix kept), short one-case files.
+  The sets keep theirs (peak at most -1 dBFS, 20 to 90 s).
+- **String Studio is loaded only when a note needs it**, so additive sets and every case file render
+  where it isn't installed. Changing the additive engine leaves the sets as they were: new features
+  draw from streams of their own after a plain line's (a wide-vibrato render on Linux matched the
+  set to 3e-8).
 
 # Work Guidance
 
@@ -73,7 +91,11 @@ rules are in [NOTES.md](NOTES.md).
 cargo test -p mxm-synthetic-audio
 cargo clippy -p mxm-synthetic-audio --all-targets -- -D warnings
 cargo run --release -p mxm-synthetic-audio -- render <newdawn>/examples/audio [--sets a,b] [--instruments a,b]
+cargo run --release -p mxm-synthetic-audio -- cases <out> <case files or folders> [--tier T] [--only TEXT]
 ```
+
+`cases::tests` hold truth v2 to its word: the f0 is the sum of its parts, the period marks fall a
+period apart, a re-render on its own f0 is the case bit for bit, the stems sum to the mix.
 
 A render checks itself: a note that can't be tuned, a file over -1 dBFS or outside 20 to 90 s
 fails or warns. After a change to an engine, check a file against its truth with an independent

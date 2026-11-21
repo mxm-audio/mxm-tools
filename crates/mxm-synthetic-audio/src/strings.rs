@@ -218,6 +218,20 @@ pub const SETTLE_WINDOW: f64 = 0.3;
 /// The render starts this long before note-on, so the bend is in place first.
 const LEAD: f64 = 0.05;
 
+/// String Studio, loaded the first time a note asks for it, so the sets that don't play it
+/// render where it isn't installed.
+#[derive(Default)]
+pub struct Lazy(Option<Strings>);
+
+impl Lazy {
+    pub fn get(&mut self) -> Result<&mut Strings> {
+        if self.0.is_none() {
+            self.0 = Some(Strings::load()?);
+        }
+        Ok(self.0.as_mut().expect("just loaded"))
+    }
+}
+
 pub struct Strings {
     instrument: Instrument,
     default_state: Vec<u8>,

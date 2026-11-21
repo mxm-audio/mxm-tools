@@ -6,6 +6,7 @@
 //! `truth`.
 
 pub mod additive;
+pub mod cases;
 pub mod dsp;
 pub mod json;
 pub mod measure;

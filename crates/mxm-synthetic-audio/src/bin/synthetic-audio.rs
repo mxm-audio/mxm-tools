@@ -107,7 +107,7 @@ fn copied(instrument_index: usize, nn: usize) -> bool {
 
 /// Renders the sets named (all when none) into `root`, newDAWn's `examples/audio`.
 fn render(root: &Path, only_sets: &[String], only_instruments: &[String]) -> Result<()> {
-    let mut strings = Strings::load()?;
+    let mut strings = mxm_synthetic_audio::strings::Lazy::default();
     let mut listing = Vec::new();
     for &(set, instruments) in SETS {
         if !only_sets.is_empty() && !only_sets.iter().any(|s| s == set) {
@@ -216,10 +216,191 @@ fn render(root: &Path, only_sets: &[String], only_instruments: &[String]) -> Res
     Ok(())
 }
 
+/// The case files named: files as they are, folders' `*.json` in name order.
+fn case_files(paths: &[String]) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for p in paths {
+        let path = PathBuf::from(p);
+        if path.is_dir() {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(&path)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                .collect();
+            found.sort();
+            files.extend(found);
+        } else {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+/// `cases <out> <files or folders>… [--tier T] [--only TEXT] [--jobs N]`: every case of the files
+/// (of one tier; whose slug holds TEXT) made and written under `out`, with `out/listing.tsv`.
+fn render_cases(args: &[String]) -> Result<()> {
+    use mxm_synthetic_audio::cases;
+    let out = PathBuf::from(args.first().ok_or("cases <out> <case files>…")?);
+    let mut paths = Vec::new();
+    let (mut tier, mut only, mut jobs) = (None, None, None);
+    let mut rest = args[1..].iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--tier" => tier = rest.next().cloned(),
+            "--only" => only = rest.next().cloned(),
+            "--jobs" => jobs = rest.next().map(|j| j.parse::<usize>()).transpose()?,
+            _ => paths.push(arg.clone()),
+        }
+    }
+    let mut all = Vec::new();
+    for file in case_files(&paths)? {
+        all.extend(cases::load(&file)?);
+    }
+    let chosen: Vec<cases::Expanded> = all
+        .into_iter()
+        .filter(|c| tier.as_ref().is_none_or(|t| c.tiers.contains(t)))
+        .filter(|c| only.as_ref().is_none_or(|o| c.slug().contains(o.as_str())))
+        .collect();
+    if chosen.is_empty() {
+        return Err("no case to make".into());
+    }
+    std::fs::create_dir_all(&out)?;
+    let jobs = jobs
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::result::Result<String, String>> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..jobs)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(case) = chosen.get(i) else { break };
+                        let line = cases::make(case, None, false, None)
+                            .and_then(|made| {
+                                cases::write(&out, case, &made, mxm_synthetic_audio::GENERATOR)
+                            })
+                            .map_err(|e| format!("{}: {e}", case.slug()));
+                        done.push((i, line));
+                    }
+                    done
+                })
+            })
+            .collect();
+        let mut all: Vec<(usize, std::result::Result<String, String>)> = workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("a worker panicked"))
+            .collect();
+        all.sort_by_key(|(i, _)| *i);
+        all.into_iter().map(|(_, r)| r).collect()
+    });
+    let mut lines = Vec::new();
+    let mut failed = 0;
+    for r in results {
+        match r {
+            Ok(line) => {
+                println!("{line}");
+                lines.push(line);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                failed += 1;
+            }
+        }
+    }
+    cases::write_listing(&out, &lines)?;
+    eprintln!("{} cases made, {failed} failed", lines.len());
+    if failed > 0 {
+        return Err(format!("{failed} cases failed").into());
+    }
+    Ok(())
+}
+
+/// `rerender <case.json> --f0 <tsv|own> [--formants kept|moved] [--stem voice|mix] --out <wav>`:
+/// a written case made again on another f0, its streams and level the same.
+fn rerender(args: &[String]) -> Result<()> {
+    use mxm_synthetic_audio::cases;
+    let sidecar_path = args.first().ok_or("rerender <case.json> --f0 … --out …")?;
+    let sidecar = Json::parse(&std::fs::read_to_string(sidecar_path)?)?;
+    let (mut f0, mut moved, mut stem, mut out) = (None, false, "mix".to_owned(), None);
+    let mut rest = args[1..].iter();
+    while let Some(arg) = rest.next() {
+        let value = rest.next().ok_or("a value after the flag")?;
+        match arg.as_str() {
+            "--f0" => f0 = Some(value.clone()),
+            "--formants" => moved = value == "moved",
+            "--stem" => stem = value.clone(),
+            "--out" => out = Some(PathBuf::from(value)),
+            other => return Err(format!("unknown flag {other}").into()),
+        }
+    }
+    let text = |key: &str| -> Result<String> {
+        Ok(sidecar
+            .get(key)
+            .and_then(Json::as_str)
+            .ok_or_else(|| format!("the sidecar has no {key}"))?
+            .to_owned())
+    };
+    let (list, name, slug) = (text("list")?, text("case")?, text("slug")?);
+    let rate = sidecar
+        .get("sample_rate_hz")
+        .and_then(Json::as_f64)
+        .ok_or("no rate")?;
+    let case = cases::Expanded {
+        suffix: slug
+            .strip_prefix(&format!("{list}-{name}"))
+            .unwrap_or("")
+            .to_owned(),
+        list,
+        name,
+        rate,
+        spec: sidecar.get("spec").cloned().ok_or("no spec")?,
+        tiers: Vec::new(),
+        family: String::new(),
+        axes: Vec::new(),
+    };
+    let gain = sidecar
+        .at_path("measured.gain_db")
+        .and_then(Json::as_f64)
+        .map(mxm_synthetic_audio::dsp::db_to_gain);
+    let lead_s = sidecar.get("lead_s").and_then(Json::as_f64).unwrap_or(0.3);
+    let duration = sidecar
+        .get("duration_s")
+        .and_then(Json::as_f64)
+        .unwrap_or(60.0);
+    let track = cases::f0_track(
+        f0.as_deref().ok_or("--f0 <tsv|own>")?,
+        rate,
+        lead_s,
+        (duration * rate) as usize + 1,
+    )?;
+    let made = cases::make(&case, track.as_deref(), moved, gain)?;
+    let audio = if stem == "mix" {
+        made.mix
+    } else {
+        made.stems
+            .into_iter()
+            .find(|(n, _)| *n == stem)
+            .ok_or_else(|| format!("no stem {stem}"))?
+            .1
+    };
+    let samples: Vec<f32> = audio.iter().map(|&v| v as f32).collect();
+    mxm_audio_file::write(
+        out.ok_or("--out <wav>")?,
+        &samples,
+        1,
+        rate as u32,
+        mxm_audio_file::Target::WavFloat32,
+    )?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     mxm_vst3_host::serve_probe();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("cases") => render_cases(&args[1..])?,
+        Some("rerender") => rerender(&args[1..])?,
         Some("render") => {
             // render <examples/audio> [--sets a,b] [--instruments a,b]
             let root = PathBuf::from(args.get(1).ok_or("render <examples/audio>")?);
@@ -373,7 +554,9 @@ fn main() -> Result<()> {
                 mxm_audio_file::Target::WavFloat32,
             )?;
         }
-        _ => eprintln!("usage: synthetic-audio render|params|text|state|preset|try ..."),
+        _ => eprintln!(
+            "usage: synthetic-audio cases|rerender|render|params|text|state|preset|try ..."
+        ),
     }
     Ok(())
 }

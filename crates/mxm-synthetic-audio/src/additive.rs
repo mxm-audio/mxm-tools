@@ -340,6 +340,41 @@ pub struct Line {
     /// this f0 (a vibrato's midline): the resonances still colour the partials as the pitch moves,
     /// but the level follows `amp` alone.
     pub centre_hz: Option<Vec<f64>>,
+    /// How many harmonics at most; `MAX_HARMONICS` unless a low note needs more to reach the top.
+    pub harmonics: usize,
+    /// Harmonics held at a level against another's, per sample: `(harmonic, reference, dB)`, the
+    /// dB `NaN` where it isn't held (a fundamental exactly 28 dB under the 2nd, whatever the
+    /// envelope does at that pitch).
+    pub relative: Vec<(usize, usize, Vec<f64>)>,
+    /// A second series at the half-integer multiples of f0 (period doubling), dB against the
+    /// envelope at each partial's frequency, per sample; `-inf` where there is none.
+    pub sub_db: Option<Vec<f64>>,
+    /// Random amplitude modulation of some harmonics (a rough voice's unsteady partials).
+    pub roughness: Option<Roughness>,
+    /// The envelope stretched by this factor, per sample (1 where the formants stay where they
+    /// are): a tone re-rendered at another f0 with its formants moved by the ratio.
+    pub formant_scale: Option<Vec<f64>>,
+}
+
+/// Which harmonics a rough voice's modulation reaches, how deep it is per sample (0 to 1), and
+/// how fast it wanders (the smoothing of its noise, s).
+#[derive(Clone, Debug)]
+pub struct Roughness {
+    pub odd: bool,
+    pub even: bool,
+    pub from: usize,
+    pub depth: Vec<f64>,
+    pub smooth_s: f64,
+}
+
+/// A tone's parts kept apart: the harmonic part, the noise under it, and the period marks: the
+/// fractional sample where the fundamental's phase passes each whole cycle, and where the
+/// half-integer series' does (every second period), when it sounds.
+pub struct Parts {
+    pub tone: Vec<f64>,
+    pub noise: Vec<f64>,
+    pub marks: Vec<f64>,
+    pub sub_marks: Vec<f64>,
 }
 
 impl Line {
@@ -354,6 +389,11 @@ impl Line {
             harmonic_db: Vec::new(),
             only: None,
             centre_hz: None,
+            harmonics: MAX_HARMONICS,
+            relative: Vec::new(),
+            sub_db: None,
+            roughness: None,
+            formant_scale: None,
         };
         for i in 0..n {
             let (hz, amp, noise, bright) = f(i as f64 / rate);
@@ -368,18 +408,49 @@ impl Line {
 
 /// Partials are updated every `CONTROL` samples and ramped between.
 const CONTROL: usize = 32;
-const MAX_HARMONICS: usize = 80;
+/// The harmonics a line has unless it asks for more.
+pub const MAX_HARMONICS: usize = 80;
 
 /// Renders `line` with `profile` at `rate`. `rng` seeds the partials' wobble and the noise.
 pub fn render(profile: &Profile, line: &Line, rate: f64, rng: &mut Rng) -> Vec<f64> {
+    let parts = render_parts(profile, line, rate, rng);
+    parts
+        .tone
+        .iter()
+        .zip(&parts.noise)
+        .map(|(t, n)| t + n)
+        .collect()
+}
+
+/// Where a phase that grew from `before` to `after` cycles over the sample ending at `i` passed
+/// whole cycles, as fractional samples.
+fn passes(before: f64, after: f64, i: usize, marks: &mut Vec<f64>) {
+    let mut whole = before.floor() + 1.0;
+    while whole <= after {
+        let frac = (whole - before) / (after - before);
+        marks.push(i as f64 - 1.0 + frac);
+        whole += 1.0;
+    }
+}
+
+/// Renders `line` with `profile` at `rate`, its parts apart. The draws from `rng` are the same as
+/// `render`'s for a line that uses none of the later features (the roughness, the half-integer
+/// series), and those features draw from streams of their own after them.
+pub fn render_parts(profile: &Profile, line: &Line, rate: f64, rng: &mut Rng) -> Parts {
     let n = line.hz.len();
+    let harmonics = line.harmonics.max(1);
     let mut out = vec![0.0; n];
     if n == 0 {
-        return out;
+        return Parts {
+            tone: out,
+            noise: Vec::new(),
+            marks: Vec::new(),
+            sub_marks: Vec::new(),
+        };
     }
     let nyquist_guard = 0.42 * rate;
     let b = profile.inharmonicity;
-    let stretch: Vec<f64> = (1..=MAX_HARMONICS)
+    let stretch: Vec<f64> = (1..=harmonics)
         .map(|k| {
             let k = k as f64;
             ((1.0 + b * k * k) / (1.0 + b)).sqrt()
@@ -388,15 +459,30 @@ pub fn render(profile: &Profile, line: &Line, rate: f64, rng: &mut Rng) -> Vec<f
     // Each partial's slow level wobble, at the control rate.
     let blocks = n / CONTROL + 2;
     let control_rate = rate / CONTROL as f64;
-    let wobble: Vec<Vec<f64>> = (0..MAX_HARMONICS)
+    let wobble: Vec<Vec<f64>> = (0..harmonics)
         .map(|_| crate::dsp::slow_noise(rng, blocks, control_rate, 3.0))
         .collect();
-    let mut phase = vec![0.0f64; MAX_HARMONICS];
+    let mut phase = vec![0.0f64; harmonics];
     // Random starting phases, as a real tone has.
     for p in phase.iter_mut() {
         *p = rng.range(0.0, std::f64::consts::TAU);
     }
-    let mut current = vec![0.0f64; MAX_HARMONICS];
+    // A rough voice's partials: each modulated by its own noise, smoothed over `smooth_s`, drawn
+    // after everything a plain line draws.
+    let rough: Vec<Vec<f64>> = match &line.roughness {
+        Some(r) => (0..harmonics)
+            .map(|_| crate::dsp::slow_noise(rng, blocks, control_rate, 1.0 / r.smooth_s.max(1e-4)))
+            .collect(),
+        None => Vec::new(),
+    };
+    let mut sub_phase = vec![0.0f64; harmonics];
+    if line.sub_db.is_some() {
+        for p in sub_phase.iter_mut() {
+            *p = rng.range(0.0, std::f64::consts::TAU);
+        }
+    }
+    let mut sub_current = vec![0.0f64; harmonics];
+    let mut current = vec![0.0f64; harmonics];
     let override_db = |k: usize| -> f64 {
         line.harmonic_db
             .iter()
@@ -404,6 +490,11 @@ pub fn render(profile: &Profile, line: &Line, rate: f64, rng: &mut Rng) -> Vec<f
             .map(|(_, db)| *db)
             .sum()
     };
+    // The fundamental's phase in cycles, unwrapped, for the period marks.
+    let mut cycles = phase[0] / std::f64::consts::TAU;
+    let mut sub_cycles = sub_phase[0] / std::f64::consts::TAU;
+    let mut marks = Vec::new();
+    let mut sub_marks = Vec::new();
     let mut start = 0;
     let mut block = 0;
     while start < n {
@@ -411,9 +502,21 @@ pub fn render(profile: &Profile, line: &Line, rate: f64, rng: &mut Rng) -> Vec<f
         let f0 = line.hz[start].max(1.0);
         let bright = line.bright[start].clamp(0.0, 1.0);
         let tilt = profile.tilt_soft + (profile.tilt_loud - profile.tilt_soft) * bright;
+        let scale = line
+            .formant_scale
+            .as_ref()
+            .map_or(1.0, |s| s[start].max(1e-3));
+        let envelope = |f: f64, f0: f64| {
+            if scale == 1.0 {
+                profile.envelope_db(f, f0, bright)
+            } else {
+                profile.envelope_db(f / scale, f0 / scale, bright)
+            }
+        };
         let partials = |f0: f64| -> Vec<f64> {
-            let mut target = vec![0.0f64; MAX_HARMONICS];
-            for k in 1..=MAX_HARMONICS {
+            let mut db = vec![f64::NEG_INFINITY; harmonics];
+            let mut fade = vec![0.0f64; harmonics];
+            for k in 1..=harmonics {
                 let f = k as f64 * f0 * stretch[k - 1];
                 if f > nyquist_guard {
                     break;
@@ -423,17 +526,44 @@ pub fn render(profile: &Profile, line: &Line, rate: f64, rng: &mut Rng) -> Vec<f
                 {
                     continue;
                 }
-                let mut db = -tilt * (k as f64).log2() + profile.envelope_db(f, f0, bright);
+                let mut level = -tilt * (k as f64).log2() + envelope(f, f0);
                 if k % 2 == 0 && f < profile.even_until_hz {
-                    db += profile.even_db;
+                    level += profile.even_db;
                 }
-                db += override_db(k);
-                db += profile.shimmer_db * wobble[k - 1][block];
+                level += override_db(k);
+                level += profile.shimmer_db * wobble[k - 1][block];
+                db[k - 1] = level;
                 // A partial near the guard fades out rather than stopping.
-                let fade = ((nyquist_guard - f) / (0.05 * rate)).clamp(0.0, 1.0);
-                target[k - 1] = db_to_gain(db) * fade;
+                fade[k - 1] = ((nyquist_guard - f) / (0.05 * rate)).clamp(0.0, 1.0);
             }
-            target
+            for (h, reference, held) in &line.relative {
+                let v = held[start];
+                if !v.is_nan() && (1..=harmonics).contains(h) && (1..=harmonics).contains(reference)
+                {
+                    db[h - 1] = db[reference - 1] + v;
+                }
+            }
+            if let Some(r) = &line.roughness {
+                let depth = r.depth[start];
+                if depth > 0.0 {
+                    for k in r.from.max(1)..=harmonics {
+                        if (k % 2 == 1 && r.odd) || (k % 2 == 0 && r.even) {
+                            let g = (1.0 + depth * rough[k - 1][block]).max(0.0);
+                            db[k - 1] += crate::dsp::gain_to_db(g.max(1e-6));
+                        }
+                    }
+                }
+            }
+            db.iter()
+                .zip(&fade)
+                .map(|(&d, &f)| {
+                    if d.is_finite() {
+                        db_to_gain(d) * f
+                    } else {
+                        0.0
+                    }
+                })
+                .collect()
         };
         let mut target = partials(f0);
         if let Some(centre) = &line.centre_hz {
@@ -447,7 +577,39 @@ pub fn render(profile: &Profile, line: &Line, rate: f64, rng: &mut Rng) -> Vec<f
             }
         }
         let len = end - start;
-        for k in 0..MAX_HARMONICS {
+        for i in start..end {
+            let step = line.hz[i] / rate;
+            passes(cycles, cycles + step, i, &mut marks);
+            cycles += step;
+            if line.sub_db.is_some() {
+                passes(sub_cycles, sub_cycles + 0.5 * step, i, &mut sub_marks);
+                sub_cycles += 0.5 * step;
+            }
+        }
+        if let Some(sub_db) = &line.sub_db {
+            // The series at (j - 1/2) f0, each partial at the mean of the two harmonics beside it.
+            let gain = db_to_gain(sub_db[start]);
+            for j in 0..harmonics {
+                let neighbours = 0.5 * (target[j.saturating_sub(1)] + target[j]);
+                let a1 = if sub_db[start].is_finite() && (j as f64 + 0.5) * f0 < nyquist_guard {
+                    neighbours * gain
+                } else {
+                    0.0
+                };
+                let a0 = sub_current[j];
+                for (m, i) in (start..end).enumerate() {
+                    let a = a0 + (a1 - a0) * (m as f64 / len as f64);
+                    sub_phase[j] +=
+                        std::f64::consts::TAU * (j as f64 + 0.5) * line.hz[i] * stretch[j] / rate;
+                    if a != 0.0 {
+                        out[i] += a * line.amp[i] * sub_phase[j].sin();
+                    }
+                }
+                sub_phase[j] %= std::f64::consts::TAU;
+                sub_current[j] = a1;
+            }
+        }
+        for k in 0..harmonics {
             let (a0, a1) = (current[k], target[k]);
             if a0 == 0.0 && a1 == 0.0 {
                 // Keep the phase moving so a partial that returns stays continuous.
@@ -470,6 +632,7 @@ pub fn render(profile: &Profile, line: &Line, rate: f64, rng: &mut Rng) -> Vec<f
         block += 1;
     }
     // Noise: white through the profile's band, set against the tone's RMS where it sounds fully.
+    let mut noise_out = vec![0.0; n];
     let peak_amp = line.amp.iter().fold(0.0f64, |p, &a| p.max(a));
     if peak_amp > 0.0 && line.noise.iter().any(|&v| v > 0.0) {
         let full: Vec<usize> = (0..n).filter(|&i| line.amp[i] > 0.7 * peak_amp).collect();
@@ -499,10 +662,15 @@ pub fn render(profile: &Profile, line: &Line, rate: f64, rng: &mut Rng) -> Vec<f
             .max(1e-300);
         let gain = tone_rms / peak_amp * db_to_gain(profile.noise_db) / noise_rms;
         for i in 0..n {
-            out[i] += noise[i] * gain * line.noise[i];
+            noise_out[i] = noise[i] * gain * line.noise[i];
         }
     }
-    out
+    Parts {
+        tone: out,
+        noise: noise_out,
+        marks,
+        sub_marks,
+    }
 }
 
 #[cfg(test)]

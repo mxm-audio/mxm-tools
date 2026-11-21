@@ -113,3 +113,27 @@ within 1 cent median and 12 at most. The even-level vibrato control measured wit
 its turns; the asymmetric notes 90 % of the difference asked, which is the readback's average over
 ±45° of each turn. The clean room's survey of all 79 files the same day found three analysis
 faults the real recordings had only hinted at.
+
+## Case files and truth v2 (2026-11-21)
+
+The nine sets are hard-coded, a file of many notes, scored only by their notes; the cases the
+correction tools now need are many more, narrower and swept across their edges. So cases come
+from case files (`CASES.md`), and each is written with everything the generator knows: the f0
+every millisecond split into the parts it was composed from, the period marks, voicing, events and
+stems. Nothing in it names a tool: a scorer composes what it expects from the parts, and
+`rerender` makes the case on that f0, every stream the same.
+
+- **The additive engine's sets stay as they were.** Its new features (forced relative levels, a
+  half-integer series, roughness, a stretched envelope, more harmonics, the parts apart) draw
+  from streams of their own after a plain line's. The wide-vibrato set rendered on Linux matched
+  the Windows render within 3e-8 (float rounding of the two maths libraries).
+- **Period doubling two ways**: `sub_db`, a series at the half-integer multiples (spectral), and
+  `every_other_period_db`, every second period weaker in time (switched at the period marks over a
+  twentieth of a period). Measured on the renders: every other period 3 dB weaker puts the
+  half-integer series 18 dB under the loudest harmonic, 20 dB weaker 4 dB under; period lengths
+  alternating ±2 % put it about 32 dB under.
+- **A legato note at the same pitch is one note acoustically**: a case that means two puts
+  something between them (a gap, a dip). The first lists' merges of repeated pitches were the
+  lists' fault, not the scorer's.
+- **Rendering is quick**: 356 short cases (about 12 minutes of audio, truth and stems) in 4 s
+  on 16 threads.

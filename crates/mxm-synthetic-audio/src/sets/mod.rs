@@ -12,7 +12,7 @@ pub mod weak;
 use crate::additive::{self, Line, Profile};
 use crate::dsp::{Rng, db_to_gain, slow_noise, smoothstep};
 use crate::json::{Json, obj};
-use crate::strings::{self, Rendered, StringNote, Strings};
+use crate::strings::{self, Rendered, StringNote};
 use crate::truth::{Case, Note, Take};
 use crate::vst::Result;
 
@@ -37,7 +37,7 @@ pub fn seed_of(name: &str) -> u64 {
 /// What renders the sets: the rate, and String Studio when a set needs it.
 pub struct Context<'a> {
     pub rate: f64,
-    pub strings: &'a mut Strings,
+    pub strings: &'a mut strings::Lazy,
 }
 
 /// A note's intended centre: equal temperament from A 440, off by a player's few cents.
@@ -183,7 +183,7 @@ pub fn string_note(
     hold: f64,
     fade: f64,
 ) -> Result<Rendered> {
-    ctx.strings.note(
+    ctx.strings.get()?.note(
         instrument,
         &StringNote {
             hz,
