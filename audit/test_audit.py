@@ -430,6 +430,59 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(len(looks3), 2, f"Expected audit.md + 1 fault zoom, got {looks3}")
         self.assertTrue(looks3[1].exists())
 
+    def test_brightness_tone_tilt_and_owner_note_kind(self):
+        # Brighter tone across mid-register notes (even after A-weighted loudness matching):
+        # must trigger register TONE_BRIGHTNESS BLOCK and fail owner-note kind 'brightness'.
+        notes_spec = [("Eb3", 155.56), ("G3", 196.0), ("A3", 220.0)]
+        bright_entries, clean_entries = [], []
+        for idx, (col, f0) in enumerate(notes_spec):
+            r_arr = synth_pluck(f0=f0, brightness=0.8, click_gain=0.15, seed=400 + idx)
+            cb = synth_pluck(f0=f0, brightness=1.8, click_gain=0.15, seed=500 + idx)
+            cc = synth_pluck(f0=f0, brightness=0.8, click_gain=0.15, seed=600 + idx)
+            rp = write_wav_f32(self.dir / f"br_r_{col}.wav", r_arr, 48000)
+            bp = write_wav_f32(self.dir / f"br_cb_{col}.wav", cb, 48000)
+            cp = write_wav_f32(self.dir / f"br_cc_{col}.wav", cc, 48000)
+            bright_entries.append({"row": "mf", "col": col, "reference": str(rp), "candidate": str(bp), "f0": f0, "register": None})
+            clean_entries.append({"row": "mf", "col": col, "reference": str(rp), "candidate": str(cp), "f0": f0, "register": None})
+
+        notes_tsv = self.dir / "bright_notes.tsv"
+        notes_tsv.write_text(
+            "bright-tone\t.\tbrightness\tagg=median\tover\t3\tbad\tgood\tbrighter tone\n",
+            encoding="utf-8",
+        )
+        rep_b, _ = audit.run_audit(bright_entries, self.dir / "out_bright", "bright", notes=notes_tsv)
+        rep_c, _ = audit.run_audit(clean_entries, self.dir / "out_clean", "clean", notes=notes_tsv)
+        set_b = {(f["code"], f["severity"]) for f in rep_b["set_findings"]}
+        self.assertIn(("TONE_BRIGHTNESS", "BLOCK"), set_b, rep_b["set_findings"])
+        self.assertEqual(rep_b["owner_notes"][0]["status"], "FAIL")
+        self.assertEqual(rep_c["owner_notes"][0]["status"], "PASS")
+
+    def test_sub_f0_cabinet_excess_under_high_notes_blocks(self):
+        # High notes (>=400 Hz) with +6..+8 dB extra 120 Hz cabinet boom (under 0.72*f0, below
+        # normal 9 dB register block threshold) on >=2/3 of takes must escalate to BLOCK.
+        fs = 48000
+        lead = int(0.05 * fs)
+        notes_spec = [("A4", 440.0), ("C5", 523.25), ("E5", 659.25)]
+        entries = []
+        for idx, (col, f0) in enumerate(notes_spec):
+            r_arr = synth_pluck(fs=fs, f0=f0, click_gain=0.15, lead_s=0.05, seed=700 + idx)
+            c_arr = synth_pluck(fs=fs, f0=f0, click_gain=0.15, lead_s=0.05, seed=800 + idx)
+            t = np.arange(len(r_arr) - lead, dtype=np.float64) / fs
+            # Small natural cabinet thump in ref, +7 dB louder in candidate (120 Hz decaying over 120 ms)
+            cab = np.exp(-t / 0.12) * np.sin(2.0 * np.pi * 120.0 * t)
+            r_arr[lead:] += 0.030 * cab
+            c_arr[lead:] += 0.072 * cab
+            rp = write_wav_f32(self.dir / f"cab_r_{col}.wav", r_arr, fs)
+            cp = write_wav_f32(self.dir / f"cab_c_{col}.wav", c_arr, fs)
+            entries.append({"row": "mf", "col": col, "reference": str(rp), "candidate": str(cp), "f0": f0, "register": None})
+
+        rep, _ = audit.run_audit(entries, self.dir / "out_cab", "cab-high")
+        cab_blocks = [
+            f for f in rep["set_findings"]
+            if f["code"] == "REGISTER_BREAKDOWN" and f["band"] == "sub_body" and f["severity"] == "BLOCK"
+        ]
+        self.assertTrue(cab_blocks, f"Expected sub-f0 cabinet excess BLOCK, got {rep['set_findings']}")
+
 
 if __name__ == "__main__":
     unittest.main()

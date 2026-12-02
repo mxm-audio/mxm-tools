@@ -16,10 +16,12 @@ before an A/B listening page reaches the owner (2026-12-02).
   <takes.tsv> <root> <run>`). Writes `audit.json` (which gates `page/page.py`, including scalar
   progress MAE metrics for `--base` comparison) and `audit.md`, optionally calls
   `../sheets/sheets.py zoom --ref-on/--cand-on` on the top N faults (`--zooms`), and evaluates
-  instrument-specific `owner_notes.tsv` regression checks (`--notes`, supports `agg=worst|median`
-  and `min_fail=N`). Supports `--law` (and `--law-corpus <wav_dir|tsv>` with `--law-cache <json>`)
-  to judge timbre and attack against the median (±spread, floored at `2 dB`) of uncut neighbour
-  takes within `±3.5` semitones for single-take corpora with player/take scatter.
+  instrument-specific `owner_notes.tsv` regression checks (`--notes`, kinds `band`, `attack_burst`,
+  `punch`, `buzz`, `nasal`, `brightness`; supports `agg=worst|median` and `min_fail=N`). Supports
+  `--law` (and `--law-corpus <wav_dir|tsv>` with `--law-cache <json>`) to judge timbre, tonal
+  brightness tilt (`TONE_BRIGHTNESS`), and attack against the median (±spread, floored at `2 dB`)
+  of uncut neighbour takes within `±3.5` semitones; escalates register-wide excess `>=+5 dB` on
+  `>=2/3` of takes in sub-`0.72*f0` bands (cabinet boom under high notes) to `BLOCK`.
 - `ab_strip.py`: builds 3 short (~12 s) blinded 48 kHz WAV strips (`strip_register_ab.wav`,
   `strip_velocity.wav`, `strip_attack_zoom.wav`) plus `critic_prompt.txt` and a hidden
   `blind_key.json` for an independent audio-capable multimodal critic pass.

@@ -86,6 +86,11 @@ BAND_WARN_DB = 6.0
 BAND_BLOCK_DB = 11.0
 REG_BAND_WARN_DB = 5.0        # Systematic register-wide bias is noticeable sooner than one note
 REG_BAND_BLOCK_DB = 9.0
+REG_SUBF0_BLOCK_DB = 5.0      # Excess energy in a band below 0.72*f0 (cabinet boom under high notes)
+BRIGHT_REG_WARN_DB = 4.5      # Systematic register brightness tilt (1.6-12 kHz re 40-600 Hz, 20-250 ms)
+BRIGHT_REG_BLOCK_DB = 6.0
+BRIGHT_TAKE_WARN_DB = 9.0     # Single-take brightness tilt vs neighbour law
+BRIGHT_TAKE_BLOCK_DB = 15.0
 
 ATTACK_BURST_WARN_DB = 8.0    # 2-5 or 5-12 kHz attack burst deficit/excess
 ATTACK_BURST_BLOCK_DB = 14.0
@@ -1690,7 +1695,7 @@ def apply_neighbour_law(
         bt_masked = t.get("_band_time_masked", {})
 
         # Drop single-take timbre/attack findings that we are re-evaluating against the neighbour law
-        replace_codes = {"ATTACK_PUNCH", "HF_BURST", "NASAL_SITAR", "BAND_BALANCE"}
+        replace_codes = {"ATTACK_PUNCH", "HF_BURST", "NASAL_SITAR", "BAND_BALANCE", "TONE_BRIGHTNESS"}
         new_findings = [f for f in t["findings"] if f["code"] not in replace_codes]
 
         def add_f(code: str, sev: str, msg: str, **extra):
@@ -1775,10 +1780,31 @@ def apply_neighbour_law(
                         f_hi=min(8000.0, 10.0 * (f0_use or 100.0)),
                     )
 
-        # 4. Brightness index law (for set-level velocity contrast)
+        # 4. Brightness index law (for set-level velocity contrast + per-take tonal tilt)
         br_stat = _med_hiqr([r.get("brightness_db") for r in near])
+        br_c = t.get("brightness_db", {}).get("cand")
         if br_stat is not None:
-            law_ref["brightness_db"] = round(br_stat[0], 2)
+            br_med, br_hiqr = br_stat
+            law_ref["brightness_db"] = round(br_med, 2)
+            law_ref["brightness_hiqr_db"] = round(br_hiqr, 2)
+            if br_c is not None:
+                br_diff = br_c - br_med
+                eff_hiqr = max(LAW_MIN_HIQR_DB, br_hiqr)
+                w_thr = max(BRIGHT_TAKE_WARN_DB, 1.5 * eff_hiqr + 2.0)
+                b_thr = max(BRIGHT_TAKE_BLOCK_DB, 2.0 * eff_hiqr + 4.0)
+                if abs(br_diff) >= w_thr:
+                    sev = "BLOCK" if abs(br_diff) >= b_thr else "WARN"
+                    word = "brighter" if br_diff > 0 else "darker"
+                    add_f(
+                        "TONE_BRIGHTNESS",
+                        sev,
+                        f"Tone {word} than law by {br_diff:+.1f} dB (1.6-12k re 40-600 Hz, 20-250 ms: model {br_c:+.1f} vs law {br_med:+.1f} dB, n={len(near)}, ±{br_hiqr:.1f} dB)",
+                        diff_db=round(br_diff, 1),
+                        t0=0.02,
+                        t1=0.25,
+                        f_lo=40.0,
+                        f_hi=12000.0,
+                    )
 
         # 5. Band x Phase matrix vs neighbour law (updates t["band_time"] so register medians use law too)
         law_bt: dict[str, dict[str, float | None]] = {}
@@ -1993,19 +2019,34 @@ def analyse_registers(takes: list[dict]) -> tuple[dict, list[dict]]:
                 if len(vals) >= 2 and bkey != "air" and abs(med) >= REG_BAND_WARN_DB:
                     same_sign = sum(1 for v in vals if (v > 0) == (med > 0) and abs(v) >= REG_BAND_WARN_DB - 1.0)
                     if same_sign >= max(2, int(math.ceil(len(vals) * 0.6))):
-                        sev = "BLOCK" if abs(med) >= REG_BAND_BLOCK_DB else "WARN"
+                        f0s_reg = [
+                            t.get("pitch", {}).get("f0_ref") or t.get("pitch", {}).get("f0_nom")
+                            for t in items
+                        ]
+                        f0s_reg = [f for f in f0s_reg if f is not None and f > 0]
+                        is_sub_f0_band = (
+                            bool(f0s_reg)
+                            and sum(1 for f in f0s_reg if fhi <= 0.72 * f) * 3 >= len(f0s_reg) * 2
+                        )
+                        sub_f0_excess_block = (
+                            is_sub_f0_band
+                            and med >= REG_SUBF0_BLOCK_DB
+                            and same_sign * 3 >= len(vals) * 2
+                        )
+                        sev = "BLOCK" if (abs(med) >= REG_BAND_BLOCK_DB or sub_f0_excess_block) else "WARN"
                         dir_w = "too loud" if med > 0 else "too weak"
+                        extra_note = " [sub-f0 cabinet/body excess]" if sub_f0_excess_block else ""
                         findings.append({
                             "code": "REGISTER_BREAKDOWN",
                             "severity": sev,
                             "register": reg,
-                            "msg": f"[{reg}] {blabel} systematically {dir_w} ({med:+.1f} dB median, {same_sign}/{len(vals)} takes) in {plabel}",
+                            "msg": f"[{reg}] {blabel} systematically {dir_w} ({med:+.1f} dB median, {same_sign}/{len(vals)} takes) in {plabel}{extra_note}",
                             "band": bkey,
                             "phase": pkey,
                             "diff_db": round(med, 1),
                         })
 
-        # Roll up attack punch, 5-12k burst, nasality, and buzz per register
+        # Roll up attack punch, 5-12k burst, nasality, brightness tilt, and buzz per register
         def med_of(fn):
             vs = [fn(t) for t in items]
             vs = [v for v in vs if v is not None and math.isfinite(v)]
@@ -2030,6 +2071,31 @@ def analyse_registers(takes: list[dict]) -> tuple[dict, list[dict]]:
                 return nc - ln
             return t.get("nasal", {}).get("diff_db")
 
+        def _bright_diff(t: dict) -> float | None:
+            bc = t.get("brightness_db", {}).get("cand")
+            if bc is None:
+                return None
+            br = t.get("law_ref", {}).get("brightness_db")
+            if br is None:
+                br = t.get("brightness_db", {}).get("ref")
+            return (bc - br) if br is not None else None
+
+        b_diffs = [v for v in (_bright_diff(t) for t in items) if v is not None and math.isfinite(v)]
+        if len(b_diffs) >= 2:
+            b_med = float(np.median(b_diffs))
+            if abs(b_med) >= BRIGHT_REG_WARN_DB:
+                same_sign = sum(1 for v in b_diffs if (v > 0) == (b_med > 0) and abs(v) >= BRIGHT_REG_WARN_DB - 1.0)
+                if same_sign >= max(2, int(math.ceil(len(b_diffs) * 0.6))):
+                    sev = "BLOCK" if abs(b_med) >= BRIGHT_REG_BLOCK_DB else "WARN"
+                    word = "brighter" if b_med > 0 else "darker"
+                    findings.append({
+                        "code": "TONE_BRIGHTNESS",
+                        "severity": sev,
+                        "register": reg,
+                        "msg": f"[{reg}] Tone systematically {word} ({b_med:+.1f} dB median, {same_sign}/{len(b_diffs)} takes; 1.6-12 kHz re 40-600 Hz, 20-250 ms)",
+                        "diff_db": round(b_med, 1),
+                    })
+
         reg_stats[reg] = {
             "count": len(items),
             "blocks": sum(1 for t in items if t["verdict"] == "BLOCK"),
@@ -2037,6 +2103,7 @@ def analyse_registers(takes: list[dict]) -> tuple[dict, list[dict]]:
             "punch_diff_db": med_of(lambda t: _atk_diff(t, "punch_db")),
             "burst_5_12k_diff_db": med_of(lambda t: _atk_diff(t, "burst_5_12k_re_ring_db")),
             "nasal_diff_db": med_of(_nasal_diff),
+            "brightness_diff_db": med_of(_bright_diff),
             "buzz_attack_1_5k_db": med_of(lambda t: t.get("buzz", {}).get("attack_1-5k_off_diff_db")),
             "buzz_ring_1_5k_db": med_of(lambda t: t.get("buzz", {}).get("ring_1-5k_off_diff_db")),
             "band_time_median": bt_med,
@@ -2056,6 +2123,7 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict]) -> list[dict]:
       punch        -                       (cand - ref/law <1.6kHz peak/ring dB)
       buzz         window=attack|ring,band=1-5k|5-12k
       nasal        -                       (cand - ref/law h3-8/h1-2 dB)
+      brightness   -                       (cand - ref/law 1.6-12k re 40-600 Hz over 20-250 ms)
     Optional param: agg=worst|median (default worst), min_fail=N (default 1; fail when >=N matched takes exceed limit).
     expect: over (val <= +limit), under (val >= -limit), both (|val| <= limit)
     """
@@ -2123,6 +2191,12 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict]) -> list[dict]:
                     v = nc - law["nasal_db"]
                 else:
                     v = t.get("nasal", {}).get("diff_db")
+            elif kind == "brightness":
+                bc = t.get("brightness_db", {}).get("cand")
+                if bc is not None:
+                    br = law.get("brightness_db") if law.get("brightness_db") is not None else t.get("brightness_db", {}).get("ref")
+                    if br is not None:
+                        v = bc - br
             if v is not None and math.isfinite(v):
                 vals.append((t["label"], v))
 
@@ -2347,8 +2421,8 @@ def render_markdown(report: dict, base_diff: list[str]) -> str:
 
     lines += ["## Register Summary (medians, model minus take, dB)", ""]
     lines += [
-        "| Register | Takes | BLOCK/WARN | Punch (<1.6k) | 5-12k Burst | Nasal (h3-8) | Buzz 1-5k (atk/ring) |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| Register | Takes | BLOCK/WARN | Punch (<1.6k) | 5-12k Burst | Bright | Nasal (h3-8) | Buzz 1-5k (atk/ring) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     fmt = lambda v: "—" if v is None else f"{v:+.1f}"
     for reg, s in report["registers"].items():
@@ -2357,7 +2431,7 @@ def render_markdown(report: dict, base_diff: list[str]) -> str:
         lines.append(
             f"| {reg} | {s['count']} | {s['blocks']}/{s['warns']} | "
             f"{fmt(s['punch_diff_db'])} | {fmt(s['burst_5_12k_diff_db'])} | "
-            f"{fmt(s['nasal_diff_db'])} | {ba} / {br} |"
+            f"{fmt(s.get('brightness_diff_db'))} | {fmt(s['nasal_diff_db'])} | {ba} / {br} |"
         )
     lines.append("")
 
