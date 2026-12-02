@@ -139,6 +139,7 @@ def analyse_corpus_take(item: dict) -> dict:
         "name": Path(ref_path).name,
         "status": "CLEAN",
         "reasons": [],
+        "body_mode_notes": [],
         "weight": 1.0,
         "outlier_score": 0.0,
         "max_z": 0.0,
@@ -258,10 +259,14 @@ def score_outliers_and_weights(records: list[dict], semitones: float = 3.5, outl
     for row, pool in by_row.items():
         for rec in pool:
             midi = rec["midi"]
-            # Prefer leave-one-out neighbours when >=3 others exist, else include self
-            others = [p for p in pool if p is not rec and abs(p["midi"] - midi) <= semitones]
+            # Same-pitch peers (e.g. same note played on other strings / round-robins):
+            # if multiple strings at the exact same pitch share a punch/loudness/timbre jump,
+            # that is an instrument resonance (e.g. body/wolf mode), NOT a freak human pull!
+            same_pitch = [p for p in pool if p is not rec and abs(p["midi"] - midi) <= 0.5]
+            # Neighbours at *other* pitches within +-semitones (fall back to +-7 st if sparse)
+            others = [p for p in pool if p is not rec and 0.5 < abs(p["midi"] - midi) <= semitones]
             if len(others) < 3:
-                others = [p for p in pool if p is not rec and abs(p["midi"] - midi) <= max(semitones, 7.0)]
+                others = [p for p in pool if p is not rec and 0.5 < abs(p["midi"] - midi) <= max(semitones, 7.0)]
             if len(others) < 2:
                 continue
 
@@ -278,8 +283,30 @@ def score_outliers_and_weights(records: list[dict], semitones: float = 3.5, outl
                 q1, q3 = np.percentile(arr, [25.0, 75.0])
                 # Robust scale (IQR -> sigma) floored at 2.5 dB so tight pools don't over-flag
                 sigma = max(2.5, 0.7413 * float(q3 - q1))
-                z = (val - med) / sigma
-                zs.append((z, label, val - med, sigma))
+                diff = val - med
+                z = diff / sigma
+
+                # Body-mode protection: if other takes at the exact same pitch ALSO shift strongly
+                # in the same direction (>=1.5 sigma from neighbouring pitches), judge this take
+                # against its same-pitch peers instead of quarantining the body-mode pitch!
+                if abs(z) >= outlier_z and same_pitch:
+                    sp_vals = [p["metrics"].get(key) for p in same_pitch if p["metrics"].get(key) is not None]
+                    if sp_vals:
+                        sp_med = float(np.median(sp_vals))
+                        sp_diff = sp_med - med
+                        same_dir = (diff > 0 and sp_diff > 0) or (diff < 0 and sp_diff < 0)
+                        if same_dir and abs(sp_diff) >= 1.5 * sigma:
+                            # Measure deviation relative to same-pitch peers (allowing a generous 1.2x floor
+                            # for open-string vs fretted coupling differences at a body mode)
+                            peer_scale = max(sigma, 4.0)
+                            z_peer = (val - sp_med) / peer_scale
+                            if abs(z_peer) < outlier_z:
+                                rec["body_mode_notes"].append(
+                                    f"{label} {diff:+.1f} dB reproducible across {len(sp_vals) + 1} takes at {rec['col']}"
+                                )
+                                z = z_peer
+                                diff = val - sp_med
+                zs.append((z, label, diff, sigma))
 
             if not zs:
                 continue
@@ -408,12 +435,14 @@ def render_markdown(title: str, records: list[dict], curves: dict, medoids: list
     n_out = sum(1 for r in records if r["status"] == "OUTLIER")
     n_bad = n_tot - n_clean - n_cut - n_out
     n_rumble = sum(1 for r in records if r.get("rumble_rel_db") is not None and r["rumble_rel_db"] > -26.0)
+    n_modes = sum(1 for r in records if r.get("body_mode_notes"))
 
     lines = [
         f"# Corpus Vetting Report: {title}",
         "",
         f"**{n_clean}/{n_tot} takes CLEAN** "
         f"({n_cut} CUT at onset, {n_out} OUTLIER pulls, {n_bad} silent/clipped; "
+        f"{n_modes} kept as reproducible pitch/body modes across strings; "
         f"{n_rumble} with loud sub-f0 room rumble; {len(medoids)} medoid A/B picks).",
         "",
         "## Per-Dynamic Corpus Summary (CLEAN takes: median ± half-IQR)",
@@ -443,6 +472,15 @@ def render_markdown(title: str, records: list[dict], curves: dict, medoids: list
             f"{stat_str('burst_5_12k_re_ring_db')} | {stat_str('brightness_db')} | {stat_str('nasal_db')} |"
         )
     lines.append("")
+
+    mode_takes = [r for r in records if r.get("body_mode_notes") and r["status"] == "CLEAN"]
+    if mode_takes:
+        mode_takes.sort(key=lambda r: (r["midi"], r["row"]))
+        lines += ["## Reproducible Pitch / Body Modes Kept (agreed across strings at same pitch)", ""]
+        lines += ["| Take | Notes | File |", "|---|---|---|"]
+        for r in mode_takes[:30]:
+            lines.append(f"| {r['col']} {r['row']} | {'; '.join(r['body_mode_notes'])} | `{r['name']}` |")
+        lines.append("")
 
     flagged = [r for r in records if r["status"] != "CLEAN"]
     if flagged:
@@ -503,6 +541,7 @@ def run_vet(
             "clean": sum(1 for r in records if r["status"] == "CLEAN"),
             "cut": sum(1 for r in records if r["status"] == "CUT"),
             "outlier": sum(1 for r in records if r["status"] == "OUTLIER"),
+            "body_mode_kept": sum(1 for r in records if r.get("body_mode_notes") and r["status"] == "CLEAN"),
             "medoids": len(medoids),
         },
         "law_curves": curves,

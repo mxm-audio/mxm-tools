@@ -533,6 +533,36 @@ class AuditTests(unittest.TestCase):
         corpus_recs = audit.load_law_corpus(vetted_tsv)
         self.assertEqual(len(corpus_recs), rep["counts"]["clean"])
 
+    def test_vet_corpus_keeps_reproducible_body_mode_across_strings(self):
+        # A real body mode (like Iowa's 222 Hz top mode draining A3/A4 on EVERY string)
+        # gives high punch reproducibly across multiple strings at the exact same pitch:
+        # vet_corpus must KEEP those takes as CLEAN (not quarantine them as player outliers),
+        # while still quarantining a single-string freak pull at a non-mode pitch!
+        corpus_dir = self.dir / "mode_corpus"
+        corpus_dir.mkdir()
+        notes_spec = [
+            ("F3", 174.61), ("Gb3", 185.00), ("G3", 196.00), ("Ab3", 207.65),
+            ("Bb3", 233.08), ("B3", 246.94), ("C4", 261.63),
+        ]
+        for idx, (col, f0) in enumerate(notes_spec):
+            arr = synth_pluck(f0=f0, click_gain=0.25, punch_gain=0.4, seed=1000 + idx)
+            write_wav_f32(corpus_dir / f"Guitar.ff.sulD.mono.{col}.wav", arr, 48000)
+        # Body-mode pitch A3 (220 Hz) played on 3 different strings: ALL 3 have high punch!
+        for s_idx, string_name in enumerate(("sulE", "sulA", "sulD")):
+            arr = synth_pluck(f0=220.0, click_gain=0.25, punch_gain=5.5, seed=1100 + s_idx)
+            write_wav_f32(corpus_dir / f"Guitar.ff.{string_name}.mono.A3.wav", arr, 48000)
+        # Freak single-string pull on G3 (sulA only, disagrees with sulD G3)
+        freak = synth_pluck(f0=196.0, click_gain=2.5, punch_gain=5.5, seed=1200)
+        write_wav_f32(corpus_dir / "Guitar.ff.sulA.mono.G3.wav", freak, 48000)
+
+        rep, _ = vet_corpus.run_vet(corpus_dir, self.dir / "mode_vet", title="mode-test")
+        by_name = {t["name"]: t for t in rep["takes"]}
+        for string_name in ("sulE", "sulA", "sulD"):
+            t = by_name[f"Guitar.ff.{string_name}.mono.A3.wav"]
+            self.assertEqual(t["status"], "CLEAN", f"Body-mode take {t['name']} should be kept CLEAN: {t}")
+            self.assertTrue(t["body_mode_notes"], f"Expected body_mode_notes on {t['name']}")
+        self.assertEqual(by_name["Guitar.ff.sulA.mono.G3.wav"]["status"], "OUTLIER")
+
 
 if __name__ == "__main__":
     unittest.main()
