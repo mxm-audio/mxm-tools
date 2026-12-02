@@ -28,6 +28,11 @@ Usage:
 Options:
   --base <dir_or_audit.json>  Compare against a previous run's audit.json
   --notes <owner_notes.tsv>   Evaluate permanent owner-note regression checks
+  --law                       Compare against local neighbour-take law (median & IQR within ±N semitones,
+                              cut takes excluded) instead of a single noisy/outlier take
+  --law-semitones <F>         Half-width in semitones for --law grouping (default 3.5)
+  --law-corpus <path_or_glob> Optional extra reference WAVs/manifest for --law (cached in --law-cache)
+  --law-cache <json_path>     Cache path for --law-corpus features
   --zooms [N]                 Auto-zoom top N faults via sheets.py (default 3 when passed)
   --title <text>              Title for audit.md
   --no-fail                   Always exit 0 even when BLOCK faults exist (default exits 2 on BLOCK)
@@ -37,8 +42,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import glob
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -351,32 +358,79 @@ def band_powers_in_window(
     return out
 
 
-def estimate_end_hiss_bands(x: np.ndarray, anchor: int, fs: int) -> dict[str, float]:
-    """Estimate recording noise floor per band from quiet non-silent tail slices (ignores digital fade-out)."""
+def is_take_cut(x_raw: np.ndarray, anchor: int, fs: int) -> bool:
+    """True when a recording starts mid-waveform (cut right at the pluck/hit, <=2 ms pre-roll)."""
+    if len(x_raw) < 16:
+        return False
+    return anchor <= int(0.002 * fs)
+
+
+def estimate_noise_floor_bands(x: np.ndarray, anchor: int, fs: int) -> dict[str, float]:
+    """Estimate ambient room/mic floor per band from pre-onset silence AND non-faded late slices.
+
+    Digitally faded tails (e.g. Iowa guitar) drop below -95 dBFS at the file end, which hid steady
+    room rumble/hiss in earlier versions. Checking both pre-onset (>=50 ms before anchor) and the
+    15th percentile of non-faded (>-90 dBFS) 150 ms slices after 0.3 s recovers the true floor.
+    """
+    slices: list[dict[str, float]] = []
+    # 1. Pre-onset room floor (when >= 50 ms of pre-roll exists)
+    if anchor >= int(0.050 * fs):
+        pre_t0 = max(0.0, (anchor / fs) - 0.25)
+        pre_t1 = (anchor / fs) - 0.015
+        if pre_t1 - pre_t0 >= 0.03:
+            bp = band_powers_in_window(x, 0, fs, pre_t0, pre_t1)
+            if bp is not None:
+                tot = sum(v for v in bp.values() if math.isfinite(v))
+                if db_pow(tot) > -95.0:
+                    slices.append(bp)
+    # 2. Quietest non-faded 150 ms slices anywhere after 0.3 s from anchor
     dur = (len(x) - anchor) / fs
-    if dur < 0.6:
-        return {key: -120.0 for key, _, _, _ in BANDS}
-    start = max(0.3, dur * 0.45)
-    t = start
-    slices = []
-    while t + 0.2 <= dur:
-        bp = band_powers_in_window(x, anchor, fs, t, t + 0.2)
-        if bp is not None:
-            tot = sum(v for v in bp.values() if math.isfinite(v))
-            # Skip digitally faded/silent slices (<-95 dBFS) so end fades don't hide steady room hiss
-            if db_pow(tot) > -95.0:
-                slices.append(bp)
-        t += 0.15
-    if not slices:
-        return {key: -120.0 for key, _, _, _ in BANDS}
+    late_slices: list[dict[str, float]] = []
+    if dur >= 0.5:
+        t = 0.30
+        while t + 0.15 <= dur:
+            bp = band_powers_in_window(x, anchor, fs, t, t + 0.15)
+            if bp is not None:
+                tot = sum(v for v in bp.values() if math.isfinite(v))
+                if db_pow(tot) > -90.0:
+                    late_slices.append(bp)
+            t += 0.12
     out = {}
     for key, _, _, _ in BANDS:
-        vals = [s[key] for s in slices if math.isfinite(s[key])]
-        if not vals:
-            out[key] = -120.0
-        else:
-            out[key] = float(db_pow(np.median(vals)))
+        cands = []
+        if slices and math.isfinite(slices[0][key]):
+            cands.append(float(db_pow(slices[0][key])))
+        lvals = [s[key] for s in late_slices if math.isfinite(s[key])]
+        if lvals:
+            cands.append(float(db_pow(np.percentile(lvals, 15))))
+        out[key] = max(cands) if cands else -120.0
     return out
+
+
+def sub_f0_power_share(
+    x: np.ndarray, anchor: int, fs: int, t0: float, t1: float, lo: float, hi: float, f_cut: float
+) -> tuple[float, float] | None:
+    """Return (sub_f0_fraction, above_cut_power) inside [lo, hi] split at f_cut."""
+    a = anchor + int(t0 * fs)
+    b = anchor + int(t1 * fs)
+    if a < 0 or b > len(x) or (b - a) < 32:
+        return None
+    seg = x[a:b]
+    w = np.hanning(len(seg))
+    w_pow = float(np.sum(w * w))
+    nfft = 1 << max(int(math.ceil(math.log2(len(seg)))) + 1, 10)
+    spec = np.abs(np.fft.rfft(seg * w, nfft)) ** 2
+    scale = 2.0 / (nfft * w_pow)
+    f = np.fft.rfftfreq(nfft, 1.0 / fs)
+    sel_all = (f >= lo) & (f < min(hi, 0.48 * fs))
+    sel_sub = (f >= lo) & (f < min(f_cut, hi, 0.48 * fs))
+    sel_hi = (f >= max(lo, f_cut)) & (f < min(hi, 0.48 * fs))
+    p_all = float(np.sum(spec[sel_all]) * scale)
+    if p_all <= 1e-30:
+        return None
+    p_sub = float(np.sum(spec[sel_sub]) * scale)
+    p_hi = float(np.sum(spec[sel_hi]) * scale)
+    return p_sub / p_all, p_hi
 
 
 def estimate_partials_and_B(
@@ -401,9 +455,9 @@ def estimate_partials_and_B(
         target = n * f0_nom
         if target >= 0.45 * fs:
             break
-        # Search +/-3.5% (wide enough for stiff strings & slight mistuning)
-        lo = target * 0.965
-        hi = target * (1.035 + 0.002 * n * n)
+        # Never overlap neighbouring harmonics n-1 / n+1 (prevents pluck notches grabbing n+1 and blowing up B)
+        lo = max(target * 0.965, (n - 0.35) * f0_nom)
+        hi = min(target * (1.035 + 0.0005 * n * n), (n + 0.35) * f0_nom)
         sel = (f >= lo) & (f <= min(hi, 0.46 * fs))
         if not sel.any():
             continue
@@ -424,19 +478,22 @@ def estimate_partials_and_B(
             found.append((n, hz, float(db(spec[k]))))
     if len(found) < 2:
         return f0_nom, 0.0, found
-    # Fit (hz / n)^2 = f0^2 * (1 + B * n^2) using partials 1..8
-    fit_pts = [p for p in found if p[0] <= 8]
+    # Robust Theil-Sen fit of (hz / n)^2 = c0 + c1 * n^2 on partials 2..10 (immune to n=1 body pull & notched partials)
+    fit_pts = [p for p in found if 2 <= p[0] <= 10]
     if len(fit_pts) >= 3:
         ns = np.array([p[0] for p in fit_pts], dtype=np.float64)
         ys = np.array([(p[1] / p[0]) ** 2 for p in fit_pts], dtype=np.float64)
-        # Simple linear regression ys = c0 + c1 * n^2
-        x_var = ns * ns
-        A = np.vstack([np.ones_like(x_var), x_var]).T
-        coef, *_ = np.linalg.lstsq(A, ys, rcond=None)
-        if coef[0] > 0:
-            B = float(np.clip(coef[1] / coef[0], 0.0, 0.02))
-            # f0 is the 1st partial frequency: sqrt(c0 * (1 + B))
-            f0_fit = float(math.sqrt(coef[0] * (1.0 + B)))
+        slopes = []
+        for i in range(len(ns)):
+            for j in range(i + 1, len(ns)):
+                dn2 = ns[j] * ns[j] - ns[i] * ns[i]
+                if dn2 > 0:
+                    slopes.append((ys[j] - ys[i]) / dn2)
+        c1 = max(0.0, float(np.median(slopes))) if slopes else 0.0
+        c0 = float(np.median(ys - c1 * ns * ns))
+        if c0 > 0:
+            B = float(np.clip(c1 / c0, 0.0, 0.015))
+            f0_fit = float(math.sqrt(c0 * (1.0 + B)))
             return f0_fit, B, found
     # Fallback: median of hz / n over partials 2..6
     p26 = [p[1] / p[0] for p in found if 2 <= p[0] <= 6]
@@ -472,17 +529,29 @@ def on_off_harmonic_split(
     if not in_band.any():
         return None
     # Mark bins near stretched harmonic series n * f0 * sqrt((1 + B*n^2)/(1 + B))
+    # Also snap each harmonic center to the strongest local narrowband peak within ±3% so slight
+    # stiffness (B) estimation error on clean high partials never leaks into off-harmonic buzz.
     on_mask = np.zeros(len(f), dtype=bool)
     n_max = int(hi / max(f0, 20.0)) + 2
-    df_win = max(12.0, 2.5 * fs / max(len(seg), 1))
+    df = f[1] - f[0]
+    df_win = max(14.0, 2.5 * fs / max(len(seg), 1))
     for n in range(1, min(n_max, 250)):
         fn = n * f0 * math.sqrt((1.0 + B * n * n) / (1.0 + B))
         if fn > hi + 50.0:
             break
         if fn < f_lo - 50.0:
             continue
-        hw = max(df_win, 0.016 * fn)
-        on_mask |= np.abs(f - fn) <= hw
+        # Snap to narrow tonal peak within ±3% if prominent (>12 dB over local median)
+        s_lo = max(1, int((fn * 0.97) / df))
+        s_hi = min(len(spec) - 1, int((fn * 1.03) / df) + 1)
+        center = fn
+        if s_hi > s_lo + 2:
+            k_pk = s_lo + int(np.argmax(spec[s_lo:s_hi]))
+            med = float(np.median(spec[s_lo:s_hi])) + 1e-30
+            if db_pow(spec[k_pk]) - db_pow(med) >= 12.0:
+                center = float(f[k_pk])
+        hw = max(df_win, 0.018 * center)
+        on_mask |= np.abs(f - center) <= hw
     on_p = float(np.sum(spec[in_band & on_mask]) * scale)
     off_p = float(np.sum(spec[in_band & (~on_mask)]) * scale)
     return float(db_pow(on_p)), float(db_pow(off_p))
@@ -500,8 +569,15 @@ def find_extra_lines(
     f_lo: float,
     f_hi: float,
     f0: float | None,
+    B_ref: float = 0.0,
+    B_cand: float = 0.0,
 ) -> list[dict]:
-    """Both-ways tonal peak comparison over [t0, t1] in [f_lo, f_hi]."""
+    """Both-ways tonal peak comparison over [t0, t1] in [f_lo, f_hi].
+
+    For pitched notes, skips integer harmonics where the take sits in a pluck-point comb notch
+    (take dips >=10 dB below its own neighbours n-1/n+1 while the candidate does NOT stick out
+    above its own neighbours), so normal player pluck-point variation never reads as EXTRA_RESONANCE.
+    """
     ra, rb = ar + int(t0 * fsr), ar + int(t1 * fsr)
     ca, cb = ac + int(t0 * fsc), ac + int(t1 * fsc)
     if rb > len(xr) or cb > len(xc) or (rb - ra) < 128 or (cb - ca) < 128:
@@ -522,10 +598,55 @@ def find_extra_lines(
     if not sel_r.any() or not sel_c.any():
         return []
     loudest = max(float(np.max(spec_r[sel_r] + aw_r[sel_r])), float(np.max(spec_c[sel_c] + aw_c[sel_c])))
+
+    def peak_at(spec: np.ndarray, df: float, hz_target: float) -> float | None:
+        if hz_target <= 20.0 or hz_target >= hi:
+            return None
+        tol = max(6.0, 0.02 * hz_target)
+        lo_i = max(0, int((hz_target - tol) / df))
+        hi_i = min(len(spec), int((hz_target + tol) / df) + 1)
+        return float(np.max(spec[lo_i:hi_i])) if hi_i > lo_i else None
+
+    def is_harmonic_pluck_notch(who: str, hz: float, mine_lvl: float, mine_spec: np.ndarray, df_m: float, B_mine: float) -> bool:
+        """Skip integer harmonics where the difference is pluck-point comb variation, not an extra line.
+
+        EXTRA_RESONANCE / MISSING_LINE targets off-harmonic tonal lines (cowbell, wolf tone, aliasing)
+        or a runaway harmonic sticking >10 dB above its own n-1/n+1 neighbours. Normal integer harmonics
+        over the other signal's pluck-point comb notch (or fundamental drained by a body mode) belong to
+        BAND_BALANCE / NASAL_SITAR, not EXTRA_RESONANCE.
+        """
+        if not f0 or f0 <= 0:
+            return False
+        n_est = max(1, int(round(hz / f0)))
+        best_n = None
+        for n in (n_est - 1, n_est, n_est + 1):
+            if n < 1:
+                continue
+            fn = n * f0 * math.sqrt((1.0 + B_mine * n * n) / (1.0 + B_mine))
+            if abs(hz - fn) <= max(10.0, 0.028 * fn):
+                best_n = n
+                break
+        if best_n is None:
+            return False
+        if best_n == 1:
+            return True
+        m_nbrs = []
+        for k in (best_n - 1, best_n + 1):
+            if k < 1:
+                continue
+            fk = k * f0 * math.sqrt((1.0 + B_mine * k * k) / (1.0 + B_mine))
+            pm = peak_at(mine_spec, df_m, fk)
+            if pm is not None:
+                m_nbrs.append(pm)
+        if not m_nbrs:
+            return True
+        # Only flag an integer harmonic if it sticks out >10 dB above its OWN neighbours (runaway resonance)
+        return (mine_lvl - max(m_nbrs)) <= 10.0
+
     out = []
-    for who, mine, f_m, aw_m, other, f_o in (
-        ("model", spec_c, fc, aw_c, spec_r, fr),
-        ("take", spec_r, fr, aw_r, spec_c, fc),
+    for who, mine, f_m, aw_m, B_m, other, f_o in (
+        ("model", spec_c, fc, aw_c, B_cand, spec_r, fr),
+        ("take", spec_r, fr, aw_r, B_ref, spec_c, fc),
     ):
         df_m = f_m[1] - f_m[0]
         df_o = f_o[1] - f_o[0]
@@ -551,6 +672,8 @@ def find_extra_lines(
             theirs = float(np.max(other[o_lo:o_hi]))
             diff = float(mine[p] - theirs)
             if diff >= EXTRA_LINE_DIFF_WARN_DB:
+                if is_harmonic_pluck_notch(who, hz, float(mine[p]), mine, df_m, B_m):
+                    continue
                 rel = float(mine[p] + aw_m[p] - loudest)
                 found.append({
                     "who": who,
@@ -628,6 +751,51 @@ def band_envelope_metrics(
     }
 
 
+def attack_metrics(
+    x: np.ndarray, a: int, fs: int, ring_w: tuple[float, float] | None = None
+) -> dict[str, float]:
+    """Attack punch (<1.6 kHz peak/ring), 2-5k & 5-12k burst re ring/low, and HF-LF arrival lag."""
+    dur = (len(x) - a) / fs
+    if ring_w is None:
+        is_short = dur < 0.35
+        ring_w = (0.06, min(0.25, dur - 0.01)) if is_short else (0.20, min(1.00, dur - 0.02))
+    seg = x[a:min(len(x), a + int(1.1 * fs))]
+    if len(seg) < int(0.06 * fs):
+        return {}
+    w2 = max(1, int(0.002 * fs))
+    h = max(1, int(0.0005 * fs))
+    w5 = max(1, int(0.005 * fs))
+    n60 = min(len(seg), int(0.060 * fs))
+    n25 = min(len(seg), int(0.025 * fs))
+    bp_low = bandpass_fft(seg, fs, 60.0, 1600.0)
+    bp_25 = bandpass_fft(seg, fs, 2000.0, 5000.0)
+    bp_512 = bandpass_fft(seg, fs, 5000.0, 12000.0)
+    r0, r1 = int(ring_w[0] * fs), min(len(seg), int(ring_w[1] * fs))
+    ring_rms = float(np.sqrt(np.mean(seg[r0:r1] ** 2))) if r1 > r0 + 16 else float(np.sqrt(np.mean(seg ** 2)))
+    low_pk_60 = float(np.max(short_rms(bp_low[:n60], w5, h)))
+    n30 = min(len(seg), int(0.030 * fs))
+    punch_db = float(db(np.max(short_rms(bp_low[:n30], w5, h))) - db(ring_rms))
+    b25_pk = float(np.max(short_rms(bp_25[:n25], w2, h)))
+    b512_pk = float(np.max(short_rms(bp_512[:n25], w2, h)))
+    b25_60 = float(np.sqrt(np.mean(bp_25[:n60] ** 2)))
+    b512_60 = float(np.sqrt(np.mean(bp_512[:n60] ** 2)))
+    n40 = min(len(seg), int(0.040 * fs))
+    bp_hf = bandpass_fft(seg[:n40], fs, 2000.0, 10000.0)
+    env_lf = short_rms(bp_low[:n40], w2, h)
+    env_hf = short_rms(bp_hf, w2, h)
+    t_lf = (int(np.argmax(env_lf >= 0.5 * env_lf.max())) * h / fs * 1000.0) if env_lf.max() > 0 else 0.0
+    t_hf = (int(np.argmax(env_hf >= 0.5 * env_hf.max())) * h / fs * 1000.0) if env_hf.max() > 0 else 0.0
+    return {
+        "punch_db": punch_db,
+        "burst_2_5k_re_ring_db": float(db(b25_pk) - db(ring_rms)),
+        "burst_5_12k_re_ring_db": float(db(b512_pk) - db(ring_rms)),
+        "burst_2_5k_re_low_db": float(db(b25_60) - db(low_pk_60)),
+        "burst_5_12k_re_low_db": float(db(b512_60) - db(low_pk_60)),
+        "hf_lag_ms": float(t_hf - t_lf),
+        "hf_present": float(db(b512_pk) - db(low_pk_60)),
+    }
+
+
 # -------------------------------------------------------------------------------------------------
 # Single-take analysis
 # -------------------------------------------------------------------------------------------------
@@ -666,6 +834,7 @@ def audit_pair(
 
     ar, ar_1pct = find_anchor(xr, fsr)
     ac, ac_1pct = find_anchor(xc, fsc)
+    take_cut = is_take_cut(xr_raw, ar, fsr)
 
     # Loudness matching (A-weighted over first 1.0 s, or file duration for short hits)
     dur_r = (len(xr) - ar) / fsr
@@ -697,7 +866,7 @@ def audit_pair(
 
     pre_r = pre_onset_rel(xr, ar, fsr)
     pre_c = pre_onset_rel(xc_m, ac, fsc)
-    if pre_c is not None and pre_c > -36.0:
+    if not take_cut and pre_c is not None and pre_c > -36.0:
         if pre_r is not None:
             pre_diff = pre_c - pre_r
             if pre_diff >= PRE_ONSET_WARN_DB:
@@ -730,50 +899,9 @@ def audit_pair(
     is_short = dur_r < 0.35
     ring_w = (0.06, min(0.25, dur_r - 0.01)) if is_short else (0.20, min(1.00, dur_r - 0.02, dur_c - 0.02))
 
-    def attack_stats(x: np.ndarray, a: int, fs: int) -> dict[str, float]:
-        seg = x[a:min(len(x), a + int(1.1 * fs))]
-        if len(seg) < int(0.06 * fs):
-            return {}
-        w2 = max(1, int(0.002 * fs))
-        h = max(1, int(0.0005 * fs))
-        w5 = max(1, int(0.005 * fs))
-        n60 = min(len(seg), int(0.060 * fs))
-        n25 = min(len(seg), int(0.025 * fs))
-        bp_low = bandpass_fft(seg, fs, 60.0, 1600.0)
-        bp_25 = bandpass_fft(seg, fs, 2000.0, 5000.0)
-        bp_512 = bandpass_fft(seg, fs, 5000.0, 12000.0)
-        # Ring reference RMS (broadband over ring window)
-        r0, r1 = int(ring_w[0] * fs), min(len(seg), int(ring_w[1] * fs))
-        ring_rms = float(np.sqrt(np.mean(seg[r0:r1] ** 2))) if r1 > r0 + 16 else float(np.sqrt(np.mean(seg ** 2)))
-        low_pk_60 = float(np.max(short_rms(bp_low[:n60], w5, h)))
-        # Punch (<1.6 kHz peak in 0-30 ms over ring RMS)
-        n30 = min(len(seg), int(0.030 * fs))
-        punch_db = float(db(np.max(short_rms(bp_low[:n30], w5, h))) - db(ring_rms))
-        # HF burst peaks (2 ms RMS in 0-25 ms) & 0-60 ms RMS, re ring RMS & re low attack peak
-        b25_pk = float(np.max(short_rms(bp_25[:n25], w2, h)))
-        b512_pk = float(np.max(short_rms(bp_512[:n25], w2, h)))
-        b25_60 = float(np.sqrt(np.mean(bp_25[:n60] ** 2)))
-        b512_60 = float(np.sqrt(np.mean(bp_512[:n60] ** 2)))
-        # Arrival time (ms to 50% of 0-40 ms peak envelope) for LF vs HF (2-10 kHz)
-        n40 = min(len(seg), int(0.040 * fs))
-        bp_hf = bandpass_fft(seg[:n40], fs, 2000.0, 10000.0)
-        env_lf = short_rms(bp_low[:n40], w2, h)
-        env_hf = short_rms(bp_hf, w2, h)
-        t_lf = (int(np.argmax(env_lf >= 0.5 * env_lf.max())) * h / fs * 1000.0) if env_lf.max() > 0 else 0.0
-        t_hf = (int(np.argmax(env_hf >= 0.5 * env_hf.max())) * h / fs * 1000.0) if env_hf.max() > 0 else 0.0
-        return {
-            "punch_db": punch_db,
-            "burst_2_5k_re_ring_db": float(db(b25_pk) - db(ring_rms)),
-            "burst_5_12k_re_ring_db": float(db(b512_pk) - db(ring_rms)),
-            "burst_2_5k_re_low_db": float(db(b25_60) - db(low_pk_60)),
-            "burst_5_12k_re_low_db": float(db(b512_60) - db(low_pk_60)),
-            "hf_lag_ms": float(t_hf - t_lf),
-            "hf_present": float(db(b512_pk) - db(low_pk_60)),
-        }
-
-    atk_r = attack_stats(xr, ar, fsr)
-    atk_c = attack_stats(xc_m, ac, fsc)
-    if atk_r and atk_c:
+    atk_r = attack_metrics(xr, ar, fsr, ring_w)
+    atk_c = attack_metrics(xc_m, ac, fsc, ring_w)
+    if atk_r and atk_c and not take_cut:
         punch_diff = atk_c["punch_db"] - atk_r["punch_db"]
         if abs(punch_diff) >= PUNCH_WARN_DB:
             sev = "BLOCK" if abs(punch_diff) >= PUNCH_BLOCK_DB else "WARN"
@@ -811,8 +939,13 @@ def audit_pair(
                     f_hi=f_hi,
                 )
         lag_diff = atk_c["hf_lag_ms"] - atk_r["hf_lag_ms"]
-        if lag_diff >= LATE_HF_WARN_MS and max(atk_r["burst_2_5k_re_ring_db"], atk_c["burst_2_5k_re_ring_db"]) > -35.0:
-            sev = "BLOCK" if lag_diff >= LATE_HF_BLOCK_MS else "WARN"
+        # Candidate HF is only "late" if the candidate ITSELF lags >= LATE_HF_WARN_MS behind its own LF
+        if (
+            atk_c["hf_lag_ms"] >= LATE_HF_WARN_MS
+            and lag_diff >= LATE_HF_WARN_MS
+            and max(atk_r["burst_2_5k_re_ring_db"], atk_c["burst_2_5k_re_ring_db"]) > -35.0
+        ):
+            sev = "BLOCK" if (atk_c["hf_lag_ms"] >= LATE_HF_BLOCK_MS and lag_diff >= LATE_HF_BLOCK_MS) else "WARN"
             add(
                 "LATE_HF_ATTACK",
                 sev,
@@ -824,16 +957,15 @@ def audit_pair(
                 f_hi=10000.0,
             )
 
-    # --- 3. 6-Band x 5-Phase Matrix (take-hiss masked, anchored to WHOLE take peak) ---
-    hiss_r = estimate_end_hiss_bands(xr, ar, fsr)
-    # Whole-take loudness reference: peak band power across the early phases (0..0.25 s).
-    # Using whole-take peak (not a quiet tail phase's own peak!) prevents inaudible room hiss
-    # in 1.5-3.0 s or sub-f0 mains hum from generating bogus -120 dB deficits.
+    # --- 3. 6-Band x 5-Phase Matrix (take-hiss & sub-f0 room-rumble masked) ---
+    hiss_r = estimate_noise_floor_bands(xr, ar, fsr)
     take_ref_bp = band_powers_in_window(xr, ar, fsr, 0.0, min(0.30, dur_r))
     take_peak_db = float(db_pow(max((v for v in take_ref_bp.values() if math.isfinite(v)), default=1e-12))) if take_ref_bp else lr
     aud_floor_db = take_peak_db + FLOOR_REL_DB
 
     band_time: dict[str, dict[str, float | None]] = {}
+    band_time_ref: dict[str, dict[str, float | None]] = {}
+    band_time_cand: dict[str, dict[str, float | None]] = {}
     band_time_hiss: dict[str, dict[str, bool]] = {}
     worst_bt = (0.0, None)
     for pkey, plabel, t0, t1 in PHASES:
@@ -842,28 +974,58 @@ def audit_pair(
         if bpr is None or bpc is None:
             continue
         band_time[pkey] = {}
+        band_time_ref[pkey] = {}
+        band_time_cand[pkey] = {}
         band_time_hiss[pkey] = {}
         for bkey, blabel, flo, fhi in BANDS:
             pr, pc = bpr[bkey], bpc[bkey]
             if not (math.isfinite(pr) and math.isfinite(pc)):
                 band_time[pkey][bkey] = None
+                band_time_ref[pkey][bkey] = None
+                band_time_cand[pkey][bkey] = None
                 band_time_hiss[pkey][bkey] = False
                 continue
             dr, dc = float(db_pow(pr)), float(db_pow(pc))
+            # If the recording was cut mid-waveform at sample 0, skip 0-15 ms impact cells
+            if take_cut and pkey == "impact":
+                band_time[pkey][bkey] = None
+                band_time_ref[pkey][bkey] = None
+                band_time_cand[pkey][bkey] = round(max(dc, aud_floor_db) - take_peak_db, 2)
+                band_time_hiss[pkey][bkey] = False
+                continue
             is_hiss = dr <= hiss_r[bkey] + HISS_MARGIN_DB
-            # Sub-f0 band in late ring/tail (e.g. 40-220 Hz on A5 = 880 Hz) is room hum unless loud
-            sub_f0_late = (f0 is not None and fhi <= 0.65 * f0 and pkey in ("ring", "tail") and dr < take_peak_db - 28.0)
-            band_time_hiss[pkey][bkey] = is_hiss or sub_f0_late
+            # Sub-f0 room rumble masking in ring/tail (whatever the rumble's level!):
+            # 1) Entire band strictly below 0.72*f0 -> pure non-harmonic rumble/hum.
+            # 2) Band straddling 0.72*f0 (e.g. Sub/Body 40-220 Hz on Eb3=154 Hz or C4=258 Hz):
+            #    compare only the harmonic portion [0.72*f0, fhi] when >55% of take power is sub-f0!
+            sub_f0_rumble = False
+            if f0 is not None and f0 > 0 and pkey in ("ring", "tail"):
+                f_cut = 0.72 * f0
+                if fhi <= f_cut:
+                    sub_f0_rumble = True
+                elif flo < f_cut < fhi:
+                    split_r = sub_f0_power_share(xr, ar, fsr, t0, t1, flo, fhi, f_cut)
+                    split_c = sub_f0_power_share(xc_m, ac, fsc, t0, t1, flo, fhi, f_cut)
+                    if split_r is not None and split_r[0] >= 0.55:
+                        dr = float(db_pow(split_r[1]))
+                        if split_c is not None:
+                            dc = float(db_pow(split_c[1]))
+                        if dr < aud_floor_db:
+                            sub_f0_rumble = True
+            band_time_hiss[pkey][bkey] = is_hiss or sub_f0_rumble
             # Both below audibility floor -> inaudible, skip
             if max(dr, dc) < aud_floor_db:
                 band_time[pkey][bkey] = None
+                band_time_ref[pkey][bkey] = None
+                band_time_cand[pkey][bkey] = None
                 continue
-            # Clamp both at the audibility floor so numerical zero never creates -150 dB noise
             dr_c = max(dr, aud_floor_db)
             dc_c = max(dc, aud_floor_db)
+            band_time_ref[pkey][bkey] = None if (is_hiss or sub_f0_rumble) else round(dr_c - take_peak_db, 2)
+            band_time_cand[pkey][bkey] = round(dc_c - take_peak_db, 2)
             diff = dc_c - dr_c
-            # If take is down in recording hiss/hum, never penalize candidate being quieter!
-            if (is_hiss or sub_f0_late) and diff < 0.0:
+            # If take is down in recording hiss or sub-f0 room rumble, never penalize candidate deficit!
+            if (is_hiss or sub_f0_rumble) and diff < 0.0:
                 band_time[pkey][bkey] = 0.0
                 continue
             band_time[pkey][bkey] = round(diff, 2)
@@ -895,11 +1057,12 @@ def audit_pair(
     nasal_info: dict[str, float | None] = {"ref_db": None, "cand_db": None, "diff_db": None}
     buzz_info: dict[str, float | None] = {}
     f0_use = f0
-    B_use = 0.0
+    B_r_use = 0.0
+    B_c_use = 0.0
     if f0 is not None and f0 > 0:
         f0_r, B_r, parts_r = estimate_partials_and_B(xr, ar, fsr, f0)
         f0_c, B_c, parts_c = estimate_partials_and_B(xc_m, ac, fsc, f0)
-        f0_use, B_use = f0_r, B_r
+        f0_use, B_r_use, B_c_use = f0_r, B_r, B_c
         # Compare pitch on partials 2..6 (ear's pitch, immune to body-mode pull on f0)
         rmap = {n: hz for n, hz, _ in parts_r}
         cmap = {n: hz for n, hz, _ in parts_c}
@@ -958,12 +1121,13 @@ def audit_pair(
                     f_hi=min(8000.0, 10.0 * f0),
                 )
 
-        # On-partial vs off-harmonic split (buzz/rattle/wash/sterile)
+        # On-partial vs off-harmonic split using EACH signal's OWN (f0, B) so slight stiffness
+        # differences on clean high partials never leak into off-harmonic buzz!
         ref_pk_db = float(db(np.max(np.abs(xr[ar:min(len(xr), ar + int(0.5 * fsr))]))))
         for wname, t0, t1 in (("attack", 0.010, 0.120), ("ring", 0.120, 0.850)):
             for bname, flo, fhi in (("1-5k", 1000.0, 5000.0), ("5-12k", 5000.0, 12000.0)):
-                sr = on_off_harmonic_split(xr, ar, fsr, f0_use, B_use, t0, t1, flo, fhi)
-                sc = on_off_harmonic_split(xc_m, ac, fsc, f0_use, B_use, t0, t1, flo, fhi)
+                sr = on_off_harmonic_split(xr, ar, fsr, f0_r, B_r, t0, t1, flo, fhi)
+                sc = on_off_harmonic_split(xc_m, ac, fsc, f0_c, B_c, t0, t1, flo, fhi)
                 if sr is None or sc is None:
                     continue
                 on_r, off_r = sr
@@ -1002,9 +1166,9 @@ def audit_pair(
                         f_hi=fhi,
                     )
 
-    # --- Both-ways Extra / Missing Tonal Lines (attack AND ring) ---
-    extra_attack = find_extra_lines(xr, ar, fsr, xc_m, ac, fsc, 0.01, 0.20, 200.0, 8000.0, f0_use)
-    extra_ring = find_extra_lines(xr, ar, fsr, xc_m, ac, fsc, 0.20, min(1.20, dur_r - 0.02, dur_c - 0.02), 40.0, 8000.0, f0_use)
+    # --- Both-ways Extra / Missing Tonal Lines (attack AND ring, pluck-notch aware) ---
+    extra_attack = find_extra_lines(xr, ar, fsr, xc_m, ac, fsc, 0.01, 0.20, 200.0, 8000.0, f0_use, B_r_use, B_c_use)
+    extra_ring = find_extra_lines(xr, ar, fsr, xc_m, ac, fsc, 0.20, min(1.20, dur_r - 0.02, dur_c - 0.02), 40.0, 8000.0, f0_use, B_r_use, B_c_use)
     for span_name, items, t0, t1 in (("attack", extra_attack, 0.01, 0.20), ("ring", extra_ring, 0.20, 1.20)):
         if not items:
             continue
@@ -1071,6 +1235,11 @@ def audit_pair(
         # Early drop (15 -> 200 ms) mismatch (only when band is audible at 15-40 ms)
         if max(er["e_start_db"], ec["e_start_db"]) > aud_floor_db + 10.0 and math.isfinite(er["early_drop_db"]) and math.isfinite(ec["early_drop_db"]):
             ed_diff = ec["early_drop_db"] - er["early_drop_db"]
+            # If candidate is already at the silence floor at 15-40 ms, its drop=0 is NOT "decays too slowly"!
+            if ec["e_start_db"] <= aud_floor_db + 4.0 and ed_diff < 0.0:
+                ed_diff = 0.0
+            if er["e_start_db"] <= aud_floor_db + 4.0 and ed_diff > 0.0:
+                ed_diff = 0.0
             if abs(ed_diff) >= EARLY_DROP_WARN_DB:
                 sev = "BLOCK" if abs(ed_diff) >= EARLY_DROP_BLOCK_DB else "WARN"
                 word = "decays too slowly early (15-200 ms)" if ed_diff < 0 else "drops too fast early (15-200 ms)"
@@ -1092,6 +1261,11 @@ def audit_pair(
         if max(er["r0_db"], ec["r0_db"]) > aud_floor_db + 10.0 and math.isfinite(er["ring_drop_db"]) and math.isfinite(ec["ring_drop_db"]):
             rd_diff = ec["ring_drop_db"] - er["ring_drop_db"]
             if ref_r1_in_hiss and rd_diff > 0.0:
+                rd_diff = 0.0
+            # If candidate is already at the silence floor at 0.25 s, its drop=0 is NOT "rings too long"!
+            if ec["r0_db"] <= aud_floor_db + 4.0 and rd_diff < 0.0:
+                rd_diff = 0.0
+            if er["r0_db"] <= aud_floor_db + 4.0 and rd_diff > 0.0:
                 rd_diff = 0.0
             if abs(rd_diff) >= RING_DECAY_WARN_DB:
                 sev = "BLOCK" if abs(rd_diff) >= RING_DECAY_BLOCK_DB else "WARN"
@@ -1135,10 +1309,14 @@ def audit_pair(
         "rates": [fsr, fsc],
         "level_offset_db": round(level_offset_db, 2),
         "anchor_ms": [round(ar / fsr * 1000.0, 2), round(ac / fsc * 1000.0, 2)],
+        "take_cut": take_cut,
         "pre_onset_db": [round(pre_r, 1) if pre_r is not None else None,
                          round(pre_c, 1) if pre_c is not None else None],
         "attack": {"ref": {k: round(v, 2) for k, v in atk_r.items()}, "cand": {k: round(v, 2) for k, v in atk_c.items()}},
         "band_time": band_time,
+        "band_time_ref": band_time_ref,
+        "band_time_cand": band_time_cand,
+        "_band_time_masked": band_time_hiss,
         "pitch": pitch_info,
         "nasal": nasal_info,
         "buzz": buzz_info,
@@ -1155,14 +1333,442 @@ def _empty_result(row: str, col: str, f0: float | None, register: str | None, fi
         "col": col,
         "label": f"{col} {row}".strip(),
         "register": register_of(f0, register),
+        "take_cut": False,
         "verdict": "BLOCK",
         "findings": findings,
         "band_time": {},
+        "band_time_ref": {},
+        "band_time_cand": {},
         "attack": {},
         "pitch": {},
         "nasal": {},
         "buzz": {},
         "brightness_db": {},
+    }
+
+
+# -------------------------------------------------------------------------------------------------
+# Neighbour-Law Mode (--law / --law-corpus): judge against nearby uncut takes' median & IQR
+# -------------------------------------------------------------------------------------------------
+
+_NOTE_SEMI = {
+    "C": 0, "C#": 1, "DB": 1, "D": 2, "D#": 3, "EB": 3, "E": 4,
+    "F": 5, "F#": 6, "GB": 6, "G": 7, "G#": 8, "AB": 8, "A": 9,
+    "A#": 10, "BB": 10, "B": 11,
+}
+_DYN_TOKENS = {"ppp", "pp", "p", "mp", "mf", "f", "ff", "fff", "soft", "med", "medium", "loud", "hard"}
+_LAW_CACHE_VERSION = 1
+
+
+def note_to_midi(name: str) -> float | None:
+    if not name:
+        return None
+    m = re.match(r"^\s*([A-Ga-g][#b]?)(-?\d)\s*$", name.strip())
+    if not m:
+        return None
+    semi = _NOTE_SEMI.get(m.group(1).upper())
+    if semi is None:
+        return None
+    return float(semi + 12 * (int(m.group(2)) + 1))
+
+
+def take_midi(t: dict) -> float | None:
+    f0 = t.get("pitch", {}).get("f0_nom") or t.get("pitch", {}).get("f0_ref")
+    if f0 is not None and f0 > 0:
+        return float(69.0 + 12.0 * math.log2(f0 / 440.0))
+    return note_to_midi(t.get("col", ""))
+
+
+def parse_corpus_wav_meta(path: Path) -> tuple[str, float] | None:
+    """Infer (dynamic_row, midi) from a reference WAV filename (e.g. Guitar.ff.sulA.stereo.mono.Eb3.wav)."""
+    tokens = [tok for tok in re.split(r"[._\-\s]+", path.stem) if tok]
+    dyn = None
+    midi = None
+    for tok in tokens:
+        tl = tok.lower()
+        if dyn is None and tl in _DYN_TOKENS:
+            dyn = tl
+        m = note_to_midi(tok)
+        if m is not None:
+            midi = m  # prefer rightmost pitch token (e.g. ...mono.Eb3 over sulE)
+    if dyn is None or midi is None:
+        return None
+    return dyn, midi
+
+
+def extract_ref_law_record(ref_path: str, f0: float | None, row: str, midi: float) -> dict | None:
+    """Compute reference-only timbre/attack metrics for one corpus WAV; returns None if cut at onset."""
+    try:
+        xr, fsr = read_wav(ref_path)
+    except Exception:
+        return None
+    if len(xr) < 128 or float(np.max(np.abs(xr))) < 1e-6:
+        return None
+    xr = strip_sub_audio(xr, fsr)
+    ar, _ = find_anchor(xr, fsr)
+    if is_take_cut(xr, ar, fsr):
+        return None
+
+    dur_r = (len(xr) - ar) / fsr
+    atk_r = attack_metrics(xr, ar, fsr)
+    hiss_r = estimate_noise_floor_bands(xr, ar, fsr)
+    take_ref_bp = band_powers_in_window(xr, ar, fsr, 0.0, min(0.30, dur_r))
+    lr = loudness_a_db(xr, ar, fsr)
+    take_peak_db = float(db_pow(max((v for v in take_ref_bp.values() if math.isfinite(v)), default=1e-12))) if take_ref_bp else lr
+    aud_floor_db = take_peak_db + FLOOR_REL_DB
+
+    bt_ref: dict[str, dict[str, float | None]] = {}
+    for pkey, _, t0, t1 in PHASES:
+        bpr = band_powers_in_window(xr, ar, fsr, t0, t1)
+        if bpr is None:
+            continue
+        bt_ref[pkey] = {}
+        for bkey, _, flo, fhi in BANDS:
+            pr = bpr[bkey]
+            if not math.isfinite(pr):
+                bt_ref[pkey][bkey] = None
+                continue
+            dr = float(db_pow(pr))
+            is_hiss = dr <= hiss_r[bkey] + HISS_MARGIN_DB
+            sub_f0 = False
+            if f0 is not None and f0 > 0 and pkey in ("ring", "tail"):
+                f_cut = 0.72 * f0
+                if fhi <= f_cut:
+                    sub_f0 = True
+                elif flo < f_cut < fhi:
+                    sp = sub_f0_power_share(xr, ar, fsr, t0, t1, flo, fhi, f_cut)
+                    if sp is not None and sp[0] >= 0.55:
+                        dr = float(db_pow(sp[1]))
+                        if dr < aud_floor_db:
+                            sub_f0 = True
+            if is_hiss or sub_f0 or dr < aud_floor_db:
+                bt_ref[pkey][bkey] = None
+            else:
+                bt_ref[pkey][bkey] = round(max(dr, aud_floor_db) - take_peak_db, 2)
+
+    nasal_val = None
+    if f0 is not None and f0 > 0:
+        _, _, parts_r = estimate_partials_and_B(xr, ar, fsr, f0)
+        pmap = {n: 10.0 ** (lv / 10.0) for n, _, lv in parts_r}
+        low_p = sum(pmap.get(n, 0.0) for n in (1, 2))
+        mid_p = sum(pmap.get(n, 0.0) for n in range(3, 9))
+        if low_p > 0 and mid_p > 0:
+            nasal_val = round(float(10.0 * math.log10(mid_p / low_p)), 2)
+
+    bp_br = band_powers_in_window(xr, ar, fsr, 0.02, 0.25)
+    br_val = None
+    if bp_br is not None:
+        lo_p = sum(bp_br[k] for k in ("sub_body", "warmth") if math.isfinite(bp_br[k]))
+        hi_p = sum(bp_br[k] for k in ("presence", "brilliance") if math.isfinite(bp_br[k]))
+        if lo_p > 0 and hi_p > 0:
+            br_val = round(float(10.0 * math.log10(hi_p / lo_p)), 2)
+
+    return {
+        "row": row.strip().lower(),
+        "midi": round(midi, 2),
+        "ref": str(Path(ref_path).resolve()),
+        "punch_db": round(atk_r["punch_db"], 2) if "punch_db" in atk_r else None,
+        "burst_2_5k_re_ring_db": round(atk_r["burst_2_5k_re_ring_db"], 2) if "burst_2_5k_re_ring_db" in atk_r else None,
+        "burst_5_12k_re_ring_db": round(atk_r["burst_5_12k_re_ring_db"], 2) if "burst_5_12k_re_ring_db" in atk_r else None,
+        "nasal_db": nasal_val,
+        "brightness_db": br_val,
+        "band_time_ref": bt_ref,
+    }
+
+
+def load_law_corpus(corpus_path: Path, cache_path: Path | None = None) -> list[dict]:
+    """Load uncut reference records from a WAV directory or TSV manifest, with optional JSON cache."""
+    corpus_path = corpus_path.resolve()
+    items: list[tuple[str, float | None, str, float]] = []
+    if corpus_path.is_dir():
+        for p in sorted(corpus_path.glob("*.wav")):
+            meta = parse_corpus_wav_meta(p)
+            if meta is None:
+                continue
+            row, midi = meta
+            f0 = 440.0 * (2.0 ** ((midi - 69.0) / 12.0))
+            items.append((str(p), f0, row, midi))
+    elif corpus_path.is_file():
+        with open(corpus_path, encoding="utf-8", newline="") as f:
+            for r in csv.DictReader(f, delimiter="\t"):
+                ref = (r.get("reference") or "").strip()
+                row = (r.get("row") or "").strip()
+                col = (r.get("col") or "").strip()
+                if not ref or not row:
+                    continue
+                p = (corpus_path.parent / ref).resolve() if not Path(ref).is_absolute() else Path(ref).resolve()
+                f0_s = (r.get("f0") or "").strip()
+                f0 = float(f0_s) if f0_s else None
+                midi = (69.0 + 12.0 * math.log2(f0 / 440.0)) if (f0 and f0 > 0) else note_to_midi(col)
+                if midi is None:
+                    continue
+                if f0 is None:
+                    f0 = 440.0 * (2.0 ** ((midi - 69.0) / 12.0))
+                items.append((str(p), f0, row, midi))
+
+    sig = {
+        "v": _LAW_CACHE_VERSION,
+        "corpus": str(corpus_path),
+        "count": len(items),
+        "newest_mtime": max((os.path.getmtime(p) for p, _, _, _ in items if os.path.exists(p)), default=0.0),
+    }
+    if cache_path is not None and cache_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("sig") == sig and isinstance(cached.get("records"), list):
+                return cached["records"]
+        except Exception:
+            pass
+
+    records = []
+    for ref_p, f0, row, midi in items:
+        rec = extract_ref_law_record(ref_p, f0, row, midi)
+        if rec is not None:
+            records.append(rec)
+
+    if cache_path is not None:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps({"sig": sig, "records": records}), encoding="utf-8")
+        except Exception:
+            pass
+    return records
+
+
+def _med_hiqr(vals: list[float]) -> tuple[float, float] | None:
+    clean = [v for v in vals if v is not None and math.isfinite(v)]
+    if len(clean) < 2:
+        return None
+    arr = np.asarray(clean, dtype=np.float64)
+    med = float(np.median(arr))
+    q1, q3 = np.percentile(arr, [25.0, 75.0])
+    hiqr = float(min(8.0, max(0.0, 0.5 * (q3 - q1))))
+    return med, hiqr
+
+
+def apply_neighbour_law(
+    takes: list[dict],
+    semitones: float = 3.5,
+    corpus_records: list[dict] | None = None,
+) -> dict:
+    """Re-evaluate timbre/attack findings against the median (+/- spread) of uncut neighbour takes.
+
+    Single-take recordings scatter +/-10 dB note-to-note (pluck angle, fret, player variation)
+    and can contain outlier takes (e.g. Iowa's A2/A3/A4 ff) or cut takes. Comparing a general
+    instrument model to the local neighbour law within +/-semitones removes single-take noise
+    while keeping genuine model errors (dark attack, wrong brightness, wrong contrast) visible.
+    """
+    pool: list[dict] = []
+    seen_refs: set[tuple[str, str]] = set()
+    if corpus_records:
+        for rec in corpus_records:
+            pool.append(rec)
+            seen_refs.add((rec["row"], rec.get("ref", "")))
+
+    for t in takes:
+        if t.get("take_cut"):
+            continue
+        midi = take_midi(t)
+        row = t.get("row", "").strip().lower()
+        ref_key = (row, str(Path(t["reference"]).resolve()) if t.get("reference") else "")
+        if midi is None or not row or ref_key in seen_refs:
+            continue
+        seen_refs.add(ref_key)
+        ar = t.get("attack", {}).get("ref", {})
+        pool.append({
+            "row": row,
+            "midi": round(midi, 2),
+            "ref": ref_key[1],
+            "punch_db": ar.get("punch_db"),
+            "burst_2_5k_re_ring_db": ar.get("burst_2_5k_re_ring_db"),
+            "burst_5_12k_re_ring_db": ar.get("burst_5_12k_re_ring_db"),
+            "nasal_db": t.get("nasal", {}).get("ref_db"),
+            "brightness_db": t.get("brightness_db", {}).get("ref"),
+            "band_time_ref": t.get("band_time_ref", {}),
+        })
+
+    applied_count = 0
+    for t in takes:
+        midi = take_midi(t)
+        row = t.get("row", "").strip().lower()
+        if midi is None or not row:
+            continue
+        used_st = semitones
+        near = [r for r in pool if r["row"] == row and abs(r["midi"] - midi) <= used_st]
+        if len(near) < 3 and not corpus_records:
+            # Sparse canary fallback: widen search window to find at least 3 neighbours
+            used_st = max(semitones, 7.0)
+            near = [r for r in pool if r["row"] == row and abs(r["midi"] - midi) <= used_st]
+        if len(near) < 2:
+            continue
+
+        applied_count += 1
+        law_ref: dict = {"n": len(near), "semitones": used_st}
+        ac = t.get("attack", {}).get("cand", {})
+        f0_use = t.get("pitch", {}).get("f0_ref") or t.get("pitch", {}).get("f0_nom")
+        bt_masked = t.get("_band_time_masked", {})
+
+        # Drop single-take timbre/attack findings that we are re-evaluating against the neighbour law
+        replace_codes = {"ATTACK_PUNCH", "HF_BURST", "NASAL_SITAR", "BAND_BALANCE"}
+        new_findings = [f for f in t["findings"] if f["code"] not in replace_codes]
+
+        def add_f(code: str, sev: str, msg: str, **extra):
+            new_findings.append({"code": code, "severity": sev, "msg": msg, **extra})
+
+        # 1. Attack punch vs neighbour law
+        p_stat = _med_hiqr([r.get("punch_db") for r in near])
+        if p_stat is not None:
+            p_med, p_hiqr = p_stat
+            law_ref["punch_db"] = round(p_med, 2)
+            law_ref["punch_hiqr_db"] = round(p_hiqr, 2)
+            if "punch_db" in ac:
+                p_diff = ac["punch_db"] - p_med
+                w_thr = max(PUNCH_WARN_DB, 1.5 * p_hiqr + 2.0)
+                b_thr = max(PUNCH_BLOCK_DB, 2.0 * p_hiqr + 4.0)
+                if abs(p_diff) >= w_thr:
+                    sev = "BLOCK" if abs(p_diff) >= b_thr else "WARN"
+                    word = "too punchy/clicky" if p_diff > 0 else "missing attack punch"
+                    add_f(
+                        "ATTACK_PUNCH",
+                        sev,
+                        f"Attack punch (<1.6 kHz) {word}: model {ac['punch_db']:+.1f} dB vs law {p_med:+.1f} dB (n={len(near)}, ±{p_hiqr:.1f} dB, diff {p_diff:+.1f} dB)",
+                        diff_db=round(p_diff, 1),
+                        t0=0.0,
+                        t1=0.06,
+                        f_lo=60.0,
+                        f_hi=1600.0,
+                    )
+
+        # 2. HF bursts (2-5k and 5-12k) vs neighbour law
+        for key, label, flo, fhi in (
+            ("burst_2_5k_re_ring_db", "2-5 kHz", 2000.0, 5000.0),
+            ("burst_5_12k_re_ring_db", "5-12 kHz", 5000.0, 12000.0),
+        ):
+            b_stat = _med_hiqr([r.get(key) for r in near])
+            if b_stat is None:
+                continue
+            b_med, b_hiqr = b_stat
+            law_ref[key] = round(b_med, 2)
+            if key in ac:
+                b_diff = ac[key] - b_med
+                w_thr = max(ATTACK_BURST_WARN_DB, 1.5 * b_hiqr + 2.0)
+                b_thr = max(ATTACK_BURST_BLOCK_DB, 2.0 * b_hiqr + 4.0)
+                if abs(b_diff) >= w_thr:
+                    sev = "BLOCK" if abs(b_diff) >= b_thr else "WARN"
+                    word = "too harsh/bright" if b_diff > 0 else "missing attack click/snap"
+                    add_f(
+                        "HF_BURST",
+                        sev,
+                        f"Attack {label} burst {word}: model {ac[key]:+.1f} dB vs law {b_med:+.1f} dB (n={len(near)}, ±{b_hiqr:.1f} dB, diff {b_diff:+.1f} dB)",
+                        band=label,
+                        diff_db=round(b_diff, 1),
+                        t0=0.0,
+                        t1=0.04,
+                        f_lo=flo,
+                        f_hi=fhi,
+                    )
+
+        # 3. Nasality vs neighbour law
+        n_stat = _med_hiqr([r.get("nasal_db") for r in near])
+        nc_db = t.get("nasal", {}).get("cand_db")
+        if n_stat is not None:
+            n_med, n_hiqr = n_stat
+            law_ref["nasal_db"] = round(n_med, 2)
+            if nc_db is not None:
+                ndiff = nc_db - n_med
+                w_thr = max(NASAL_WARN_DB, 1.5 * n_hiqr + 2.0)
+                b_thr = max(NASAL_BLOCK_DB, 2.0 * n_hiqr + 4.0)
+                if ndiff >= w_thr:
+                    sev = "BLOCK" if ndiff >= b_thr else "WARN"
+                    add_f(
+                        "NASAL_SITAR",
+                        sev,
+                        f"Nasal/sitar balance: h3-8 vs h1-2 is {ndiff:+.1f} dB over law (model {nc_db:+.1f} vs law {n_med:+.1f} dB, n={len(near)})",
+                        diff_db=round(ndiff, 1),
+                        t0=0.05,
+                        t1=0.6,
+                        f_lo=max(40.0, 0.8 * (f0_use or 100.0)),
+                        f_hi=min(8000.0, 10.0 * (f0_use or 100.0)),
+                    )
+
+        # 4. Brightness index law (for set-level velocity contrast)
+        br_stat = _med_hiqr([r.get("brightness_db") for r in near])
+        if br_stat is not None:
+            law_ref["brightness_db"] = round(br_stat[0], 2)
+
+        # 5. Band x Phase matrix vs neighbour law (updates t["band_time"] so register medians use law too)
+        law_bt: dict[str, dict[str, float | None]] = {}
+        bt_cand = t.get("band_time_cand", {})
+        worst_bt = (0.0, None)
+        for pkey, plabel, t0, t1 in PHASES:
+            law_bt[pkey] = {}
+            t.setdefault("band_time", {}).setdefault(pkey, {})
+            for bkey, blabel, flo, fhi in BANDS:
+                # Don't average neighbours across a fixed Hz band edge where f0 enters/leaves [flo, fhi]!
+                # (e.g. C5=523 Hz inside 220-600 Hz must not form the law for Eb5=622 Hz above 600 Hz,
+                # and A3=218 Hz sitting right on the 220 Hz edge shouldn't be judged against F#3=185 Hz.)
+                if f0_use and f0_use > 0 and abs(f0_use - fhi) <= 0.05 * fhi:
+                    law_bt[pkey][bkey] = None
+                    continue
+                if f0_use and f0_use > 0 and (fhi / 1.30 <= f0_use <= fhi * 1.30):
+                    want_in = f0_use < fhi
+                    band_near = [
+                        r for r in near
+                        if ((440.0 * (2.0 ** ((r["midi"] - 69.0) / 12.0))) < fhi) == want_in
+                    ]
+                else:
+                    band_near = near
+                stat = _med_hiqr([r.get("band_time_ref", {}).get(pkey, {}).get(bkey) for r in band_near])
+                cand_v = bt_cand.get(pkey, {}).get(bkey)
+                if stat is None or cand_v is None:
+                    law_bt[pkey][bkey] = None
+                    continue
+                l_med, l_hiqr = stat
+                law_bt[pkey][bkey] = round(l_med, 2)
+                diff = cand_v - l_med
+                is_masked = bool(bt_masked.get(pkey, {}).get(bkey))
+                if f0_use and f0_use > 0 and pkey in ("ring", "tail") and fhi <= 0.95 * f0_use:
+                    is_masked = True
+                if is_masked and diff < 0.0:
+                    t["band_time"][pkey][bkey] = 0.0
+                    continue
+                t["band_time"][pkey][bkey] = round(diff, 2)
+                w_thr = max(BAND_WARN_DB, 1.5 * l_hiqr + 2.0)
+                b_thr = max(BAND_BLOCK_DB, 2.0 * l_hiqr + 4.0)
+                if abs(diff) >= w_thr:
+                    eff = (abs(diff) - w_thr + 1.0) * (0.5 if bkey == "air" else 1.0)
+                    if eff > worst_bt[0]:
+                        worst_bt = (eff, (bkey, blabel, pkey, plabel, diff, l_hiqr, w_thr, b_thr, flo, fhi, t0, t1))
+
+        if worst_bt[1] is not None:
+            _, (bkey, blabel, pkey, plabel, diff, l_hiqr, w_thr, b_thr, flo, fhi, t0, t1) = worst_bt
+            sev = "BLOCK" if abs(diff) >= b_thr and bkey != "air" else "WARN"
+            dir_w = "too loud" if diff > 0 else "too weak"
+            add_f(
+                "BAND_BALANCE",
+                sev,
+                f"{blabel} {dir_w} by {diff:+.1f} dB vs law (n={len(near)}, ±{l_hiqr:.1f} dB) in {plabel}",
+                band=bkey,
+                phase=pkey,
+                diff_db=round(diff, 1),
+                t0=t0,
+                t1=t1,
+                f_lo=flo,
+                f_hi=fhi,
+            )
+
+        law_ref["band_time"] = law_bt
+        t["law_ref"] = law_ref
+        t["findings"] = new_findings
+        t["verdict"] = "BLOCK" if any(f["severity"] == "BLOCK" for f in new_findings) else (
+            "WARN" if new_findings else "PASS"
+        )
+
+    return {
+        "enabled": True,
+        "semitones": semitones,
+        "pool_size": len(pool),
+        "applied_takes": applied_count,
     }
 
 
@@ -1184,13 +1790,22 @@ def analyse_velocity_contrast(takes: list[dict]) -> list[dict]:
         if len(items) < 2:
             continue
         soft, loud = items[0], items[-1]
-        bs_r, bl_r = soft.get("brightness_db", {}).get("ref"), loud.get("brightness_db", {}).get("ref")
+        bs_r = soft.get("law_ref", {}).get("brightness_db")
+        if bs_r is None:
+            bs_r = soft.get("brightness_db", {}).get("ref")
+        bl_r = loud.get("law_ref", {}).get("brightness_db")
+        if bl_r is None:
+            bl_r = loud.get("brightness_db", {}).get("ref")
         bs_c, bl_c = soft.get("brightness_db", {}).get("cand"), loud.get("brightness_db", {}).get("cand")
         if None not in (bs_r, bl_r, bs_c, bl_c):
             deltas_ref.append(bl_r - bs_r)
             deltas_cand.append(bl_c - bs_c)
-        ar_s = soft.get("attack", {}).get("ref", {}).get("burst_5_12k_re_ring_db")
-        ar_l = loud.get("attack", {}).get("ref", {}).get("burst_5_12k_re_ring_db")
+        ar_s = soft.get("law_ref", {}).get("burst_5_12k_re_ring_db")
+        if ar_s is None and not soft.get("take_cut"):
+            ar_s = soft.get("attack", {}).get("ref", {}).get("burst_5_12k_re_ring_db")
+        ar_l = loud.get("law_ref", {}).get("burst_5_12k_re_ring_db")
+        if ar_l is None and not loud.get("take_cut"):
+            ar_l = loud.get("attack", {}).get("ref", {}).get("burst_5_12k_re_ring_db")
         ac_s = soft.get("attack", {}).get("cand", {}).get("burst_5_12k_re_ring_db")
         ac_l = loud.get("attack", {}).get("cand", {}).get("burst_5_12k_re_ring_db")
         if None not in (ar_s, ar_l, ac_s, ac_l):
@@ -1306,19 +1921,32 @@ def analyse_registers(takes: list[dict]) -> tuple[dict, list[dict]]:
             vs = [v for v in vs if v is not None and math.isfinite(v)]
             return round(float(np.median(vs)), 1) if vs else None
 
+        def _atk_diff(t: dict, key: str) -> float | None:
+            ac = t.get("attack", {}).get("cand", {})
+            if key not in ac:
+                return None
+            lr_val = t.get("law_ref", {}).get(key)
+            if lr_val is not None:
+                return ac[key] - lr_val
+            if t.get("take_cut"):
+                return None
+            ar = t.get("attack", {}).get("ref", {})
+            return (ac[key] - ar[key]) if key in ar else None
+
+        def _nasal_diff(t: dict) -> float | None:
+            nc = t.get("nasal", {}).get("cand_db")
+            ln = t.get("law_ref", {}).get("nasal_db")
+            if nc is not None and ln is not None:
+                return nc - ln
+            return t.get("nasal", {}).get("diff_db")
+
         reg_stats[reg] = {
             "count": len(items),
             "blocks": sum(1 for t in items if t["verdict"] == "BLOCK"),
             "warns": sum(1 for t in items if t["verdict"] == "WARN"),
-            "punch_diff_db": med_of(lambda t: (
-                t["attack"]["cand"]["punch_db"] - t["attack"]["ref"]["punch_db"]
-                if t.get("attack", {}).get("cand") and t.get("attack", {}).get("ref") else None
-            )),
-            "burst_5_12k_diff_db": med_of(lambda t: (
-                t["attack"]["cand"]["burst_5_12k_re_ring_db"] - t["attack"]["ref"]["burst_5_12k_re_ring_db"]
-                if t.get("attack", {}).get("cand") and t.get("attack", {}).get("ref") else None
-            )),
-            "nasal_diff_db": med_of(lambda t: t.get("nasal", {}).get("diff_db")),
+            "punch_diff_db": med_of(lambda t: _atk_diff(t, "punch_db")),
+            "burst_5_12k_diff_db": med_of(lambda t: _atk_diff(t, "burst_5_12k_re_ring_db")),
+            "nasal_diff_db": med_of(_nasal_diff),
             "buzz_attack_1_5k_db": med_of(lambda t: t.get("buzz", {}).get("attack_1-5k_off_diff_db")),
             "buzz_ring_1_5k_db": med_of(lambda t: t.get("buzz", {}).get("ring_1-5k_off_diff_db")),
             "band_time_median": bt_med,
@@ -1334,11 +1962,11 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict]) -> list[dict]:
     TSV columns: id  take_match  kind  params  expect  limit  failed_run  passed_run  owner_words
     Supported kinds:
       band         lo=HZ,hi=HZ,t0=S,t1=S   (cand - ref band dB)
-      attack_burst band=2-5k|5-12k         (cand - ref attack burst dB)
-      punch        -                       (cand - ref <1.6kHz peak/ring dB)
+      attack_burst band=2-5k|5-12k         (cand - ref/law attack burst dB)
+      punch        -                       (cand - ref/law <1.6kHz peak/ring dB)
       buzz         window=attack|ring,band=1-5k|5-12k
-      nasal        -                       (cand - ref h3-8/h1-2 dB)
-      vel_bright   -                       (set-level ref - cand pp->ff brightening miss)
+      nasal        -                       (cand - ref/law h3-8/h1-2 dB)
+    Optional param: agg=worst|median (default worst; use agg=median for single-take corpora with outlier takes).
     expect: over (val <= +limit), under (val >= -limit), both (|val| <= limit)
     """
     results = []
@@ -1352,6 +1980,7 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict]) -> list[dict]:
         owner_words = cols[8] if len(cols) > 8 else ""
         limit = float(limit_s)
         params = dict(kv.split("=", 1) for kv in params_s.split(",") if "=" in kv)
+        agg = params.get("agg", "worst").strip().lower()
 
         matched = [t for t in takes if match_pat == "*" or re.search(match_pat, t["label"], re.I)]
         if not matched:
@@ -1361,7 +1990,11 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict]) -> list[dict]:
         vals = []
         for t in matched:
             v = None
+            law = t.get("law_ref", {})
             if kind == "band":
+                t0, t1 = float(params["t0"]), float(params["t1"])
+                if t.get("take_cut") and t0 < 0.015:
+                    continue
                 xr, fsr = read_wav(t["reference"])
                 xc, fsc = read_wav(t["candidate"])
                 xr, xc = strip_sub_audio(xr, fsr), strip_sub_audio(xc, fsc)
@@ -1369,7 +2002,6 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict]) -> list[dict]:
                 ac, _ = find_anchor(xc, fsc)
                 gain = 10.0 ** ((loudness_a_db(xr, ar, fsr) - loudness_a_db(xc, ac, fsc)) / 20.0)
                 xc = xc * gain
-                t0, t1 = float(params["t0"]), float(params["t1"])
                 lo, hi = float(params["lo"]), float(params["hi"])
                 sr = bandpass_fft(xr[ar + int(t0 * fsr):ar + int(t1 * fsr)], fsr, lo, hi)
                 sc = bandpass_fft(xc[ac + int(t0 * fsc):ac + int(t1 * fsc)], fsc, lo, hi)
@@ -1378,16 +2010,28 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict]) -> list[dict]:
             elif kind == "attack_burst":
                 b = params.get("band", "5-12k")
                 k = "burst_2_5k_re_ring_db" if b == "2-5k" else "burst_5_12k_re_ring_db"
-                if t.get("attack", {}).get("cand") and t.get("attack", {}).get("ref"):
-                    v = t["attack"]["cand"][k] - t["attack"]["ref"][k]
+                ac = t.get("attack", {}).get("cand", {})
+                if k in ac:
+                    if law.get(k) is not None:
+                        v = ac[k] - law[k]
+                    elif not t.get("take_cut") and k in t.get("attack", {}).get("ref", {}):
+                        v = ac[k] - t["attack"]["ref"][k]
             elif kind == "punch":
-                if t.get("attack", {}).get("cand") and t.get("attack", {}).get("ref"):
-                    v = t["attack"]["cand"]["punch_db"] - t["attack"]["ref"]["punch_db"]
+                ac = t.get("attack", {}).get("cand", {})
+                if "punch_db" in ac:
+                    if law.get("punch_db") is not None:
+                        v = ac["punch_db"] - law["punch_db"]
+                    elif not t.get("take_cut") and "punch_db" in t.get("attack", {}).get("ref", {}):
+                        v = ac["punch_db"] - t["attack"]["ref"]["punch_db"]
             elif kind == "buzz":
                 k = f"{params.get('window', 'attack')}_{params.get('band', '1-5k')}_off_diff_db"
                 v = t.get("buzz", {}).get(k)
             elif kind == "nasal":
-                v = t.get("nasal", {}).get("diff_db")
+                nc = t.get("nasal", {}).get("cand_db")
+                if nc is not None and law.get("nasal_db") is not None:
+                    v = nc - law["nasal_db"]
+                else:
+                    v = t.get("nasal", {}).get("diff_db")
             if v is not None and math.isfinite(v):
                 vals.append((t["label"], v))
 
@@ -1395,21 +2039,32 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict]) -> list[dict]:
             results.append({"id": nid, "status": "SKIP", "msg": "Not measurable", "words": owner_words})
             continue
 
-        if expect == "over":
-            worst_lbl, worst_v = max(vals, key=lambda x: x[1])
-            ok = worst_v <= limit
-        elif expect == "under":
-            worst_lbl, worst_v = min(vals, key=lambda x: x[1])
-            ok = worst_v >= -limit
+        if agg == "median":
+            val = float(np.median([x[1] for x in vals]))
+            lbl = f"median({len(vals)})"
+            if expect == "over":
+                ok = val <= limit
+            elif expect == "under":
+                ok = val >= -limit
+            else:
+                ok = abs(val) <= limit
         else:
-            worst_lbl, worst_v = max(vals, key=lambda x: abs(x[1]))
-            ok = abs(worst_v) <= limit
+            if expect == "over":
+                lbl, val = max(vals, key=lambda x: x[1])
+                ok = val <= limit
+            elif expect == "under":
+                lbl, val = min(vals, key=lambda x: x[1])
+                ok = val >= -limit
+            else:
+                lbl, val = max(vals, key=lambda x: abs(x[1]))
+                ok = abs(val) <= limit
 
         results.append({
             "id": nid,
             "status": "PASS" if ok else "FAIL",
-            "worst_take": worst_lbl,
-            "value": round(worst_v, 1),
+            "agg": agg,
+            "worst_take": lbl,
+            "value": round(val, 1),
             "expect": f"{expect} {limit:g}",
             "words": owner_words,
         })
@@ -1516,6 +2171,12 @@ def make_fault_zooms(takes: list[dict], out_dir: Path, count: int) -> list[Path]
 
 
 def render_markdown(report: dict, base_diff: list[str]) -> str:
+    law = report.get("law") or {}
+    law_note = ""
+    if law.get("enabled"):
+        law_note = f" *(neighbour law ±{law['semitones']:g} st, pool={law['pool_size']} uncut takes)*"
+    cut_takes = sum(1 for t in report["takes"] if t.get("take_cut"))
+    cut_note = f"; {cut_takes} cut takes" if cut_takes else ""
     lines = [
         f"# Audio Audit: {report['title']}",
         "",
@@ -1523,7 +2184,7 @@ def render_markdown(report: dict, base_diff: list[str]) -> str:
         f"{report['counts']['takes']} takes "
         f"({report['counts']['block_takes']} BLOCK, {report['counts']['warn_takes']} WARN, "
         f"{report['counts']['pass_takes']} PASS; "
-        f"{len(report['set_findings'])} set-level findings).",
+        f"{len(report['set_findings'])} set-level findings{cut_note}).{law_note}",
         "",
     ]
     if report["set_findings"]:
@@ -1596,9 +2257,31 @@ def render_markdown(report: dict, base_diff: list[str]) -> str:
     for t in report["takes"]:
         pc = fmt(t.get("pitch", {}).get("cents"))
         ac, ar = t.get("attack", {}).get("cand", {}), t.get("attack", {}).get("ref", {})
-        pd = fmt(ac["punch_db"] - ar["punch_db"]) if "punch_db" in ac and "punch_db" in ar else "—"
-        bd = fmt(ac["burst_5_12k_re_ring_db"] - ar["burst_5_12k_re_ring_db"]) if "burst_5_12k_re_ring_db" in ac and "burst_5_12k_re_ring_db" in ar else "—"
-        top = f"`{t['findings'][0]['code']}` {t['findings'][0]['msg']}" if t["findings"] else "clean"
+        lr = t.get("law_ref", {})
+        if "punch_db" in ac and lr.get("punch_db") is not None:
+            pd = fmt(ac["punch_db"] - lr["punch_db"])
+        elif t.get("take_cut"):
+            pd = "cut"
+        elif "punch_db" in ac and "punch_db" in ar:
+            pd = fmt(ac["punch_db"] - ar["punch_db"])
+        else:
+            pd = "—"
+        if "burst_5_12k_re_ring_db" in ac and lr.get("burst_5_12k_re_ring_db") is not None:
+            bd = fmt(ac["burst_5_12k_re_ring_db"] - lr["burst_5_12k_re_ring_db"])
+        elif t.get("take_cut"):
+            bd = "cut"
+        elif "burst_5_12k_re_ring_db" in ac and "burst_5_12k_re_ring_db" in ar:
+            bd = fmt(ac["burst_5_12k_re_ring_db"] - ar["burst_5_12k_re_ring_db"])
+        else:
+            bd = "—"
+        if t["findings"]:
+            top = f"`{t['findings'][0]['code']}` {t['findings'][0]['msg']}"
+            if t.get("take_cut"):
+                top += " *(take cut at onset)*"
+        elif t.get("take_cut"):
+            top = "clean *(take cut at onset; law ref)*" if lr else "take cut at onset *(attack skipped)*"
+        else:
+            top = "clean"
         lines.append(f"| {t['label']} | {t['register']} | {t['verdict']} | {pc} | {pd} | {bd} | {top} |")
     lines.append("")
     return "\n".join(lines)
@@ -1637,12 +2320,24 @@ def run_audit(
     base: Path | None = None,
     notes: Path | None = None,
     zooms: int = 0,
+    law: bool = False,
+    law_semitones: float = 3.5,
+    law_corpus: Path | None = None,
+    law_cache: Path | None = None,
 ) -> tuple[dict, list[Path]]:
     out_dir.mkdir(parents=True, exist_ok=True)
     takes = [
         audit_pair(e["reference"], e["candidate"], e["f0"], e["row"], e["col"], e["register"])
         for e in entries
     ]
+    law_meta: dict = {"enabled": False}
+    if law or law_corpus is not None:
+        corpus_records = None
+        if law_corpus is not None:
+            cache_p = law_cache if law_cache is not None else (out_dir / ".law_cache.json")
+            corpus_records = load_law_corpus(law_corpus, cache_p)
+        law_meta = apply_neighbour_law(takes, semitones=law_semitones, corpus_records=corpus_records)
+
     vel_findings = analyse_velocity_contrast(takes)
     reg_stats, reg_findings = analyse_registers(takes)
     owner_notes = evaluate_owner_notes(notes, takes) if notes and notes.exists() else []
@@ -1656,6 +2351,10 @@ def run_audit(
             })
     set_findings = owner_note_blocks + vel_findings + reg_findings
 
+    # Strip internal scratch keys before serializing
+    for t in takes:
+        t.pop("_band_time_masked", None)
+
     block_takes = sum(1 for t in takes if t["verdict"] == "BLOCK")
     warn_takes = sum(1 for t in takes if t["verdict"] == "WARN")
     pass_takes = sum(1 for t in takes if t["verdict"] == "PASS")
@@ -1667,6 +2366,7 @@ def run_audit(
         "schema": 1,
         "title": title,
         "verdict": verdict,
+        "law": law_meta,
         "counts": {
             "takes": len(takes),
             "block_takes": block_takes,
@@ -1702,6 +2402,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--takes", action="store_true", help="Compatibility mode: <takes.tsv> <root> <run>")
     ap.add_argument("--base", type=Path, help="Previous run directory or audit.json")
     ap.add_argument("--notes", type=Path, help="Permanent owner_notes.tsv regression checks")
+    ap.add_argument("--law", action="store_true", help="Judge timbre/attack against median (+/- spread) of uncut neighbour takes")
+    ap.add_argument("--law-semitones", type=float, default=3.5, help="Half-width in semitones for --law (default 3.5)")
+    ap.add_argument("--law-corpus", type=Path, help="External reference WAV dir or TSV for --law (implies --law)")
+    ap.add_argument("--law-cache", type=Path, help="Optional JSON cache path for --law-corpus")
     ap.add_argument("--zooms", type=int, nargs="?", const=3, default=0, help="Auto-zoom top N faults via sheets.py")
     ap.add_argument("--title", default="")
     ap.add_argument("--no-fail", action="store_true", help="Exit 0 even when BLOCK faults exist")
@@ -1730,7 +2434,18 @@ def main(argv: list[str] | None = None) -> int:
     if not entries:
         sys.exit("audit: no reference/candidate pairs found in manifest")
 
-    report, look_paths = run_audit(entries, out_dir, title, args.base, args.notes, args.zooms)
+    report, look_paths = run_audit(
+        entries,
+        out_dir,
+        title,
+        args.base,
+        args.notes,
+        args.zooms,
+        law=args.law,
+        law_semitones=args.law_semitones,
+        law_corpus=args.law_corpus,
+        law_cache=args.law_cache,
+    )
     print(f"AUDIT {report['title']}: {report['verdict']} "
           f"({report['counts']['block_takes']} BLOCK, {report['counts']['warn_takes']} WARN, "
           f"{report['counts']['pass_takes']} PASS / {report['counts']['takes']} takes)")

@@ -15,7 +15,10 @@ before an A/B listening page reaches the owner (2026-12-02).
 - `audit.py`: universal single-take and set-level auditor (`<sheets.tsv> <out_dir>` or `--takes
   <takes.tsv> <root> <run>`). Writes `audit.json` (which gates `page/page.py`) and `audit.md`,
   optionally calls `../sheets/sheets.py zoom` on the top N faults (`--zooms`), and evaluates
-  instrument-specific `owner_notes.tsv` regression checks (`--notes`).
+  instrument-specific `owner_notes.tsv` regression checks (`--notes`, supports `agg=worst|median`).
+  Supports `--law` (and `--law-corpus <wav_dir|tsv>` with `--law-cache <json>`) to judge timbre and
+  attack against the median (±spread) of uncut neighbour takes within `±3.5` semitones for
+  single-take corpora with player/take scatter.
 - `ab_strip.py`: builds 3 short (~12 s) blinded 48 kHz WAV strips (`strip_register_ab.wav`,
   `strip_velocity.wav`, `strip_attack_zoom.wav`) plus `critic_prompt.txt` and a hidden
   `blind_key.json` for an independent audio-capable multimodal critic pass.
@@ -23,7 +26,8 @@ before an A/B listening page reaches the owner (2026-12-02).
   `vel_ramp.wav`, `chord.wav`, `release.wav` or single WAV): clipping, DC, runaway/stuck tail,
   flat velocity timbre, dark default filter, register level jumps, weak damper release.
 - `test_audit.py`: synthetic ground-truth unit tests (never recordings) proving every detector,
-  mixed sample rates, hiss masking, `ab_strip.py`, and `play_smoke.py`.
+  mixed sample rates, hiss/rumble masking, cut-take handling, pluck-notch immunity, stiffness
+  tracking, neighbour-law mode, `ab_strip.py`, and `play_smoke.py`.
 
 ## Local Contracts
 
@@ -31,6 +35,13 @@ before an A/B listening page reaches the owner (2026-12-02).
   cross-platform (Linux, Windows, macOS), zero external build step.
 - **Sample-rate independent**: every WAV is decoded and analyzed at its own rate; `<20 Hz` is
   stripped before alignment or measurement.
+- **Recording-artifact immunity**: cut takes (`anchor <= 2 ms`) skip single-take attack/impact
+  checks and are excluded from `--law` pools; ambient noise floor uses both pre-onset and non-faded
+  late slices (survives digitally faded tails) and masks sub-`0.72*f0` room rumble in `ring`/`tail`
+  regardless of level; `EXTRA_RESONANCE`/`MISSING_LINE` skips normal integer harmonics over
+  pluck-point comb notches unless the peak protrudes `>10 dB` above its own `n-1/n+1` neighbours;
+  `estimate_partials_and_B` uses non-overlapping harmonic windows + Theil-Sen slope over partials
+  `2..10` so string stiffness/notches never leak into off-harmonic buzz.
 - **No recordings or local paths committed**: `test_audit.py` uses purely synthetic ground truth.
 - **The Iron Rule**: whenever the owner reports an audible fault that `audit.py` did not flag as
   `WARN` or `BLOCK` on that run, add or calibrate the detector here (with a synthetic test in

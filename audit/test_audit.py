@@ -20,6 +20,7 @@ and proves:
      - OWNER_NOTES regression check (fails bad, passes fixed).
 """
 
+import math
 import struct
 import tempfile
 import unittest
@@ -57,6 +58,11 @@ def synth_pluck(
     swell: bool = False,
     t60_scale: float = 1.0,
     hiss: float = 0.0,
+    B: float = 0.0,
+    notch_harmonic: int | None = None,
+    rumble_hz: float = 0.0,
+    rumble_gain: float = 0.0,
+    fade_end_s: float = 0.0,
     lead_s: float = 0.05,
     seed: int = 1,
 ) -> np.ndarray:
@@ -69,10 +75,12 @@ def synth_pluck(
 
     # Harmonics 1..20 with natural 1/n^1.3 rolloff and frequency-dependent T60
     for k in range(1, 21):
-        fk = k * f0
+        fk = k * f0 * math.sqrt((1.0 + B * k * k) / (1.0 + B))
         if fk >= 0.44 * fs:
             break
         amp = (1.0 / (k ** 1.3)) * (brightness ** (min(k - 1, 10) / 5.0))
+        if notch_harmonic == k:
+            amp *= 0.02
         if 3 <= k <= 8:
             amp *= nasal_boost
         t60 = (2.8 / (1.0 + 0.18 * (k - 1))) * t60_scale
@@ -126,6 +134,17 @@ def synth_pluck(
 
     if hiss > 0:
         y += hiss * rng.standard_normal(len(y))
+    if rumble_hz > 0 and rumble_gain > 0:
+        t_all = np.arange(len(y), dtype=np.float64) / fs
+        y += rumble_gain * (
+            np.sin(2.0 * np.pi * rumble_hz * t_all + 0.3)
+            + 0.6 * np.sin(2.0 * np.pi * (rumble_hz + 7.0) * t_all + 1.1)
+        )
+    if fade_end_s > 0:
+        nf = min(len(y), int(fade_end_s * fs))
+        if nf > 4:
+            y[-nf:] *= np.linspace(1.0, 0.0, nf)
+            y[-max(2, nf // 4):] = 0.0
     return y
 
 
@@ -279,6 +298,85 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(res["verdict"], "BLOCK")
         self.assertIn("FLAT_VELOCITY_TIMBRE", codes, res["findings"])
         self.assertIn("CLIPPING", codes, res["findings"])
+
+    def test_cut_take_skips_attack_false_positives(self):
+        # Reference cut right at sample 0 mid-waveform (creates an artificial step click at sample 0)
+        full = synth_pluck(f0=311.1, click_gain=0.05, lead_s=0.05, seed=1)
+        lead = int(0.05 * 48000)
+        cut_ref = full[lead + 40:].copy()  # cut mid-waveform past the 0.8 ms rise
+        cand = synth_pluck(f0=311.1, click_gain=0.05, lead_s=0.05, seed=2)
+        res = self._pair(cut_ref, cand, f0=311.1, row="pp", col="Eb4")
+        self.assertTrue(res["take_cut"], f"Expected take_cut=True, anchor_ms={res['anchor_ms']}")
+        codes = {f["code"] for f in res["findings"]}
+        for bogus in ("HF_BURST", "ATTACK_PUNCH", "LATE_HF_ATTACK", "PRE_ONSET_LEAK"):
+            self.assertNotIn(bogus, codes, f"Cut take should not flag {bogus}: {res['findings']}")
+        self.assertIsNone(res["band_time"]["impact"]["brilliance"])
+
+    def test_sub_f0_room_rumble_and_faded_tail_masked(self):
+        # Reference on C4 (261.6 Hz) with loud 48 Hz room rumble AND digitally faded tail
+        ref = synth_pluck(f0=261.6, dur=2.2, rumble_hz=48.0, rumble_gain=0.06, fade_end_s=0.35, seed=1)
+        cand = synth_pluck(f0=261.6, dur=2.2, seed=2)
+        res = self._pair(ref, cand, f0=261.6, row="mf", col="C4")
+        self.assertEqual(res["verdict"], "PASS", f"Room rumble should not fail clean candidate: {res['findings']}")
+        self.assertGreaterEqual(res["band_time"]["ring"]["sub_body"] or 0.0, -3.0)
+
+    def test_pluck_point_comb_notch_not_flagged_as_extra_resonance(self):
+        # Reference has a -34 dB pluck-point comb notch at harmonic 5; candidate has normal harmonic 5
+        ref = synth_pluck(f0=220.0, notch_harmonic=5, seed=1)
+        cand = synth_pluck(f0=220.0, notch_harmonic=None, seed=2)
+        res = self._pair(ref, cand, f0=220.0, row="mf", col="A3")
+        codes = {f["code"] for f in res["findings"]}
+        self.assertNotIn("EXTRA_RESONANCE", codes, f"Pluck comb notch falsely flagged: {res['findings']}")
+
+    def test_stiff_string_and_notched_partial_no_false_buzz(self):
+        # Stiff string with notched 8th harmonic previously caused estimate_partials_and_B to grab
+        # harmonic 9, blow up B to 0.003, and dump clean 9th-12th harmonics into UNWANTED_BUZZ.
+        ref = synth_pluck(f0=154.0, B=0.0001, seed=1)
+        cand = synth_pluck(f0=154.0, B=0.0003, notch_harmonic=8, seed=2)
+        res = self._pair(ref, cand, f0=154.0, row="mf", col="Eb3")
+        codes = {f["code"] for f in res["findings"]}
+        self.assertNotIn("UNWANTED_BUZZ", codes, f"Clean stiff string falsely flagged as buzz: {res['findings']}")
+
+    def test_neighbour_law_mode_ignores_outlier_take_and_catches_weak_model(self):
+        # 5 adjacent notes at ff: C3 is a freak outlier take (+huge punch/click), others are normal
+        notes_spec = [("A2", 110.0), ("B2", 123.47), ("C3", 130.81), ("D3", 146.83), ("E3", 164.81)]
+        good_entries, bad_entries = [], []
+        for idx, (col, f0) in enumerate(notes_spec):
+            is_outlier = (col == "C3")
+            r_arr = synth_pluck(
+                f0=f0,
+                click_gain=2.4 if is_outlier else 0.30,
+                punch_gain=6.0 if is_outlier else 0.4,
+                seed=20 + idx,
+            )
+            c_good = synth_pluck(f0=f0, click_gain=0.30, punch_gain=0.4, seed=40 + idx)
+            c_bad = synth_pluck(f0=f0, click_gain=0.0, punch_gain=0.0, seed=60 + idx)
+            rp = write_wav_f32(self.dir / f"law_r_{col}.wav", r_arr, 48000)
+            gp = write_wav_f32(self.dir / f"law_cg_{col}.wav", c_good, 48000)
+            bp = write_wav_f32(self.dir / f"law_cb_{col}.wav", c_bad, 48000)
+            good_entries.append({"row": "ff", "col": col, "reference": str(rp), "candidate": str(gp), "f0": f0, "register": None})
+            bad_entries.append({"row": "ff", "col": col, "reference": str(rp), "candidate": str(bp), "f0": f0, "register": None})
+
+        notes_tsv = self.dir / "law_notes.tsv"
+        notes_tsv.write_text(
+            "ff-click\t\\bff$\tattack_burst\tband=5-12k,agg=median\tunder\t10\tbad\t-\tff click check\n",
+            encoding="utf-8",
+        )
+        # Plain mode BLOCKs on the freak outlier C3 take (ATTACK_PUNCH / HF_BURST)
+        rep_plain, _ = audit.run_audit(good_entries, self.dir / "plain_out", "plain", notes=notes_tsv, law=False)
+        self.assertEqual(rep_plain["verdict"], "BLOCK")
+        c3_plain_codes = {f["code"] for f in rep_plain["takes"][2]["findings"]}
+        self.assertTrue({"ATTACK_PUNCH", "HF_BURST"} & c3_plain_codes, rep_plain["takes"][2]["findings"])
+        # Neighbour law mode ignores the single freak take: 0 BLOCKs, no ATTACK_PUNCH/HF_BURST, owner note PASS
+        rep_law_good, _ = audit.run_audit(good_entries, self.dir / "law_good", "law-good", notes=notes_tsv, law=True)
+        self.assertNotEqual(rep_law_good["verdict"], "BLOCK", f"Good model should not BLOCK in --law: {rep_law_good['takes']}")
+        c3_law_codes = {f["code"] for f in rep_law_good["takes"][2]["findings"]}
+        self.assertFalse({"ATTACK_PUNCH", "HF_BURST"} & c3_law_codes, rep_law_good["takes"][2]["findings"])
+        self.assertEqual(rep_law_good["owner_notes"][0]["status"], "PASS")
+        # Weak model STILL BLOCKs in --law mode AND fails agg=median owner note!
+        rep_law_bad, _ = audit.run_audit(bad_entries, self.dir / "law_bad", "law-bad", notes=notes_tsv, law=True)
+        self.assertEqual(rep_law_bad["verdict"], "BLOCK")
+        self.assertEqual(rep_law_bad["owner_notes"][0]["status"], "FAIL")
 
 
 if __name__ == "__main__":
