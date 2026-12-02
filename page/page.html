@@ -1,0 +1,485 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Model Bench</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@600;800&family=JetBrains+Mono:wght@400;600&family=Public+Sans:wght@400;600;700&display=swap">
+<style>
+:root {
+  --bg: #f1efe9; --panel: #ffffff; --ink: #1b1813; --muted: #6a6357; --rule: #ddd7cb;
+  --accent: #9a4a12; --accent-soft: #f6e6d8; --good: #2f6b3a; --warn: #9a6b00; --bad: #b02a2a;
+  --warn-bg: #fdf5df; --bad-bg: #fbeaea; --good-bg: #e7f4ea;
+  --font-display: "Big Shoulders Display", "Arial Narrow", sans-serif;
+  --font-body: "Public Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-data: "JetBrains Mono", ui-monospace, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #14120f; --panel: #1d1a16; --ink: #ece6dc; --muted: #a59c8d; --rule: #332e27;
+    --accent: #f0a267; --accent-soft: #3a2616; --good: #7fc28a; --warn: #e5b74c; --bad: #f07b7b;
+    --warn-bg: #332a14; --bad-bg: #3b1c1c; --good-bg: #1b3120; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #14120f; --panel: #1d1a16; --ink: #ece6dc; --muted: #a59c8d; --rule: #332e27;
+  --accent: #f0a267; --accent-soft: #3a2616; --good: #7fc28a; --warn: #e5b74c; --bad: #f07b7b;
+  --warn-bg: #332a14; --bad-bg: #3b1c1c; --good-bg: #1b3120; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 400 1rem/1.55 var(--font-body); }
+.wrap { max-width: 64rem; margin: 0 auto; padding: 2.5rem max(16px, env(safe-area-inset-left, 0px)) 4rem; display: grid; gap: 2rem; }
+h1 { font: 800 3.2rem/1 var(--font-display); text-transform: uppercase; letter-spacing: 0.02em; margin: 0; }
+.eyebrow, .label { font-size: 0.8125rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; }
+header { display: grid; gap: 0.8rem; max-width: 52rem; }
+header p { margin: 0; }
+.lede { font-size: 1.2rem; line-height: 1.45; }
+.legend { display: grid; grid-template-columns: max-content 1fr; gap: 0.4rem 1rem; margin: 0; }
+.legend dt { font-weight: 700; }
+.legend dd { margin: 0; }
+@media (max-width: 36rem) { .legend { grid-template-columns: 1fr; gap: 0.1rem; } .legend dd { margin-bottom: 0.5rem; } }
+.audit-banner { border: 1px solid var(--rule); border-radius: 10px; padding: 0.9rem 1.1rem; display: grid; gap: 0.45rem; background: var(--panel); }
+.audit-banner.BLOCK { border-color: var(--bad); background: var(--bad-bg); }
+.audit-banner.WARN { border-color: var(--warn); background: var(--warn-bg); }
+.audit-banner.PASS { border-color: var(--good); background: var(--good-bg); }
+.audit-banner h2 { margin: 0; font-size: 1rem; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.audit-banner ul { margin: 0; padding-left: 1.2rem; font-size: 0.9rem; }
+.pill { display: inline-block; font: 700 0.72rem/1 var(--font-data); padding: 0.22rem 0.45rem; border-radius: 4px; text-transform: uppercase; }
+.pill.BLOCK { background: var(--bad); color: #fff; }
+.pill.WARN { background: var(--warn); color: #fff; }
+.pill.PASS { background: var(--good); color: #fff; }
+.bench { background: var(--panel); border: 1px solid var(--rule); border-radius: 10px; padding: 1.25rem clamp(1rem, 3vw, 1.75rem) 1.5rem; display: grid; gap: 1.25rem; min-width: 0; }
+.transport { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 1rem; }
+.btn { font: 600 0.95rem/1 var(--font-body); color: var(--ink); background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; padding: 0.55rem 0.9rem; cursor: pointer; }
+.btn:hover { border-color: var(--accent); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--panel); }
+.btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+.seg { display: inline-flex; flex-wrap: wrap; max-width: 100%; border: 1px solid var(--rule); border-radius: 8px; overflow: hidden; }
+.seg button { font: 600 1rem/1 var(--font-body); color: var(--ink); background: transparent; border: 0; border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule); margin-bottom: -1px; padding: 0.6rem 0.9rem; cursor: pointer; white-space: nowrap; }
+.seg button:last-child { border-right: 0; }
+.seg button[aria-pressed="true"] { background: var(--accent-soft); box-shadow: inset 0 -3px 0 var(--accent); }
+.seg button.missing { color: var(--muted); text-decoration: line-through; }
+.vol { display: inline-flex; align-items: center; gap: 0.5rem; color: var(--muted); font-size: 0.8125rem; }
+.vol input { width: 7rem; accent-color: var(--accent); }
+.grid-scroll { overflow-x: auto; min-width: 0; }
+table.takes { border-collapse: separate; border-spacing: 4px; width: 100%; min-width: 26rem; }
+.takes th { font: 600 0.8125rem/1.2 var(--font-body); color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; text-align: left; padding: 0 0.3rem; }
+.takes tbody th { font: 700 1.05rem/1 var(--font-body); color: var(--ink); text-transform: none; letter-spacing: 0; width: 4.5rem; }
+.cell { width: 100%; min-height: 2.9rem; border: 2px solid transparent; border-radius: 6px; cursor: pointer; background: var(--bg); color: var(--ink); font: 600 0.95rem/1.1 var(--font-data); font-variant-numeric: tabular-nums; display: grid; place-content: center; gap: 0.15rem; position: relative; padding: 0.2rem; }
+.cell .was { font: 400 0.7rem/1 var(--font-data); color: var(--muted); }
+.cell.v-BLOCK { border-left: 4px solid var(--bad); }
+.cell.v-WARN { border-left: 4px solid var(--warn); }
+.cell.v-PASS { border-left: 4px solid var(--good); }
+.cell.tagged::before { content: "●"; position: absolute; top: 3px; left: 5px; font-size: 0.65rem; color: var(--accent); }
+.cell:hover { border-color: var(--muted); }
+.cell[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.cell[aria-pressed="true"].playing::after { content: ""; position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: 0.25; } }
+.empty { color: var(--muted); font-size: 0.8125rem; text-align: center; }
+.bar { position: relative; height: 10px; background: var(--bg); border: 1px solid var(--rule); border-radius: 5px; cursor: pointer; }
+.bar i { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--accent); border-radius: 5px; }
+.barrow { display: flex; justify-content: space-between; font: 400 0.8125rem/1.2 var(--font-data); color: var(--muted); }
+.readout { border-top: 1px solid var(--rule); padding-top: 1rem; display: grid; gap: 0.6rem; }
+.readout h3 { margin: 0; font-size: 1.15rem; }
+.readout ol, .readout ul { margin: 0; padding-left: 1.2rem; display: grid; gap: 0.35rem; }
+.readout li .r { display: block; font: 400 0.8125rem/1.4 var(--font-data); color: var(--muted); }
+.tagger { border-top: 1px solid var(--rule); padding-top: 1rem; display: grid; gap: 0.65rem; }
+.tag-row { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.tag-btn { font: 600 0.82rem/1 var(--font-body); color: var(--ink); background: var(--bg); border: 1px solid var(--rule); border-radius: 999px; padding: 0.38rem 0.7rem; cursor: pointer; }
+.tag-btn:hover { border-color: var(--accent); }
+.tag-btn[aria-pressed="true"] { background: var(--accent); color: var(--panel); border-color: var(--accent); }
+.tag-btn.good[aria-pressed="true"] { background: var(--good); border-color: var(--good); color: #fff; }
+.fb-inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; }
+@media (max-width: 40rem) { .fb-inputs { grid-template-columns: 1fr; } }
+.fb-inputs input { width: 100%; font: 400 0.92rem/1.3 var(--font-body); padding: 0.45rem 0.65rem; border: 1px solid var(--rule); border-radius: 6px; background: var(--bg); color: var(--ink); }
+.fb-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
+.fb-msg { font-size: 0.85rem; color: var(--good); font-weight: 600; }
+.keys { font-size: 0.8125rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 0.35rem 1rem; }
+kbd { font: 600 0.85em/1 var(--font-data); border: 1px solid var(--rule); border-bottom-width: 2px; border-radius: 4px; padding: 0.15rem 0.35rem; color: var(--ink); background: var(--bg); }
+.notes { max-width: 46rem; display: grid; gap: 0.8rem; }
+.notes ul { margin: 0; padding-left: 1.2rem; display: grid; gap: 0.5rem; }
+.status { font-size: 0.8125rem; color: var(--accent); font-weight: 600; min-height: 1.2em; }
+.pictures { width: min(1560px, calc(100vw - 48px)); margin-left: calc(50% - min(780px, calc(50vw - 24px))); display: grid; gap: 0.8rem; }
+.pichead { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 1rem; }
+.pichead h2 { margin: 0; font-size: 1.15rem; }
+.pictures a { display: block; }
+.pictures img { display: block; width: 100%; height: auto; aspect-ratio: 1560 / 736; background: #fff; border: 1px solid var(--rule); border-radius: 6px; }
+.picnote { margin: 0; max-width: 46rem; font-size: 0.9rem; color: var(--muted); }
+.nopic { display: grid; place-content: center; aspect-ratio: 1560 / 736; border: 1px dashed var(--rule); border-radius: 6px; color: var(--muted); }
+@media (prefers-reduced-motion: reduce) { .cell[aria-pressed="true"].playing::after { animation: none; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <span class="eyebrow">mxm-tools · Model Bench</span>
+  <h1>Take and model</h1>
+  <p class="lede">Every recording beside its model, loudness-matched and aligned.</p>
+  <p id="howto">Press a take or a sound and it plays from its start.</p>
+</header>
+
+<div id="auditBanner"></div>
+
+<section class="bench" aria-label="Listening bench">
+  <div class="transport">
+    <div class="seg" role="group" aria-label="Source" id="sources"></div>
+    <button class="btn" id="repeat" type="button" aria-pressed="false">Repeat</button>
+    <label class="vol" for="volume">Volume <input type="range" id="volume" min="0" max="1" step="0.01" value="0.8"></label>
+  </div>
+  <div class="grid-scroll">
+    <table class="takes">
+      <thead><tr id="strengths"><th scope="col">Note</th></tr></thead>
+      <tbody id="grid"></tbody>
+    </table>
+  </div>
+  <div>
+    <div class="bar" id="bar" role="slider" aria-label="Position" tabindex="0"><i id="fill"></i></div>
+    <div class="barrow"><span id="pos">0.00 s</span><span id="dur"></span></div>
+  </div>
+  <p class="status" id="status" aria-live="polite"></p>
+  <div class="readout" id="readout"></div>
+
+  <div class="tagger" aria-label="Quick owner feedback">
+    <span class="label">Quick fault tags (for selected take)</span>
+    <div class="tag-row" id="tagRow"></div>
+    <div class="fb-inputs">
+      <input id="takeNote" type="text" placeholder="Short note on this take (optional)...">
+      <input id="overallNote" type="text" placeholder="Overall verdict / note across the set (optional)...">
+    </div>
+    <div class="fb-actions">
+      <button class="btn primary" id="copyFb" type="button">Copy feedback for agent</button>
+      <button class="btn" id="dlFb" type="button">Download JSON</button>
+      <button class="btn" id="clearFb" type="button">Clear tags</button>
+      <span class="fb-msg" id="fbMsg"></span>
+    </div>
+  </div>
+
+  <div class="keys">
+    <span><kbd>Space</kbd> stop</span><span><kbd>X</kbd> recording ↔ model</span>
+    <span id="numkeys"></span><span><kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> take</span>
+    <span><kbd>R</kbd> repeat</span><span><kbd>V</kbd> next picture</span>
+  </div>
+</section>
+
+<section class="pictures" aria-labelledby="pictitle">
+  <div class="pichead">
+    <h2 id="pictitle">Pictures</h2>
+    <div class="seg" role="group" aria-label="Picture" id="views"></div>
+  </div>
+  <div id="picbox"></div>
+  <p class="picnote" id="picnote"></p>
+</section>
+
+<section class="notes" hidden></section>
+</div>
+
+<script src="page-data.js"></script>
+<script>
+const RUNS = DATA.runs, NOW = RUNS[0], WAS = RUNS[RUNS.length - 1], MANY = RUNS.length > 1;
+const NAMES = DATA.names || {}, runName = r => NAMES[r] || r;
+const SOURCES = [["take", "Recording"], ...RUNS.map(r => [r, NAMES[r] || (MANY ? "Model " + r : "Model")])];
+const COUNTED = DATA.takes.some(t => RUNS.some(r => t.runs[r] && t.runs[r].five != null));
+const HAS_AUDIT = DATA.takes.some(t => RUNS.some(r => t.runs[r] && t.runs[r].audit));
+
+if (DATA.title) { document.title = DATA.title; document.querySelector("h1").textContent = DATA.title; }
+if (DATA.eyebrow) document.querySelector(".eyebrow").textContent = DATA.eyebrow;
+if (DATA.lede) document.querySelector(".lede").textContent = DATA.lede;
+
+if (HAS_AUDIT) {
+  document.getElementById("howto").textContent = "Press a take or a sound to play from its start. Cell borders show audit verdict (green PASS, amber WARN, red BLOCK).";
+} else if (COUNTED && MANY) {
+  document.getElementById("howto").textContent = `Press a take or a sound to play from its start. Numbers show listener 5× differences (${runName(NOW)} over ${runName(WAS)}).`;
+}
+
+if (DATA.legend) {
+  const dl = document.createElement("dl"); dl.className = "legend";
+  for (const [name, what] of DATA.legend) {
+    const dt = document.createElement("dt"); dt.textContent = name;
+    const dd = document.createElement("dd"); dd.textContent = what;
+    dl.append(dt, dd);
+  }
+  document.querySelector(".lede").after(dl);
+}
+
+// Render audit banner when audit.json was present
+if (DATA.audit) {
+  const a = DATA.audit;
+  const box = document.getElementById("auditBanner");
+  const c = a.counts;
+  const items = (a.set_findings || []).map(f => `<li><strong>[${f.sev}] ${f.code}</strong>: ${f.msg}</li>`).join("");
+  const override = a.allow_faults ? `<p><strong>Published with --allow-faults:</strong> ${a.allow_faults}</p>` : "";
+  box.className = `audit-banner ${a.verdict}`;
+  box.innerHTML = `<h2><span class="pill ${a.verdict}">${a.verdict}</span> Audit (${runName(a.run)}): ${c.block_takes} block, ${c.warn_takes} warn, ${c.pass_takes} pass / ${c.takes} takes</h2>` +
+    override + (items ? `<ul>${items}</ul>` : "");
+}
+
+const DYNAMICS = ["ppp", "pp", "p", "soft", "mp", "med", "medium", "mf", "f", "loud", "ff", "fff"];
+const loudness = s => { const d = DYNAMICS.indexOf(s); if (d >= 0) return d;
+  const n = /^v[a-z]*(\d+)$/.exec(s); return n ? 100 + +n[1] : 1000; };
+const STRENGTHS = [...new Set(DATA.takes.map(t => t.strength))].sort((a, b) => loudness(a) - loudness(b));
+const strengthName = s => s === "med" ? "medium" : s;
+const midi = n => { const m = /^([A-G])(b|#)?(-?\d)$/.exec(n); if (!m) return 0;
+  return 12 * (+m[3] + 1) + {C:0,D:2,E:4,F:5,G:7,A:9,B:11}[m[1]] + (m[2] === "#" ? 1 : m[2] === "b" ? -1 : 0); };
+const notes = [...new Set(DATA.takes.map(t => t.note))].sort((a, b) => midi(a) - midi(b));
+const find = (note, s) => DATA.takes.find(t => t.note === note && t.strength === s);
+const state = { take: null, source: "take", model: NOW, playing: false, repeat: false, players: {}, raf: 0 };
+const el = id => document.getElementById(id);
+
+// --- Quick Owner Feedback state (persisted in localStorage per page/runs) ---
+const QUICK_TAGS = [
+  ["weak_attack", "Weak attack", false],
+  ["missing_highs", "Missing highs", false],
+  ["buzz_rattle", "Buzz / rattle", false],
+  ["no_vel_contrast", "No vel contrast", false],
+  ["nasal_sitar", "Nasal / sitar", false],
+  ["wrong_decay", "Wrong decay", false],
+  ["body_off", "Body / cab off", false],
+  ["click_glitch", "Click / glitch", false],
+  ["good", "Good!", true],
+];
+const FB_KEY = "mxm-page-fb:" + (DATA.title || "") + ":" + RUNS.join(",");
+let fb = { overall: "", takes: {} };
+try { const saved = localStorage.getItem(FB_KEY); if (saved) fb = JSON.parse(saved); } catch {}
+function saveFb() { try { localStorage.setItem(FB_KEY, JSON.stringify(fb)); } catch {} syncCellTags(); }
+function takeFb(name) { if (!fb.takes[name]) fb.takes[name] = { tags: [], note: "" }; return fb.takes[name]; }
+
+function buildTagger() {
+  const row = el("tagRow");
+  for (const [id, label, isGood] of QUICK_TAGS) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "tag-btn" + (isGood ? " good" : "");
+    b.textContent = label; b.dataset.tag = id; b.setAttribute("aria-pressed", "false");
+    b.onclick = () => {
+      if (!state.take) return;
+      const rec = takeFb(state.take.name);
+      const i = rec.tags.indexOf(id);
+      if (i >= 0) rec.tags.splice(i, 1); else rec.tags.push(id);
+      saveFb(); syncTagger();
+    };
+    row.appendChild(b);
+  }
+  el("overallNote").value = fb.overall || "";
+  el("overallNote").oninput = e => { fb.overall = e.target.value; saveFb(); };
+  el("takeNote").oninput = e => { if (!state.take) return; takeFb(state.take.name).note = e.target.value; saveFb(); };
+  el("copyFb").onclick = async () => {
+    const txt = formatFeedback();
+    try { await navigator.clipboard.writeText(txt); el("fbMsg").textContent = "Copied to clipboard!"; }
+    catch { prompt("Copy feedback:", txt); }
+    setTimeout(() => { el("fbMsg").textContent = ""; }, 2500);
+  };
+  el("dlFb").onclick = () => {
+    const blob = new Blob([JSON.stringify({ run: NOW, title: DATA.title || "", ...fb }, null, 2)], { type: "application/json" });
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `feedback-${NOW}.json`; a.click();
+  };
+  el("clearFb").onclick = () => { fb = { overall: "", takes: {} }; el("overallNote").value = ""; saveFb(); syncTagger(); };
+}
+
+function syncTagger() {
+  if (!state.take) return;
+  const rec = fb.takes[state.take.name] || { tags: [], note: "" };
+  document.querySelectorAll("#tagRow .tag-btn").forEach(b => b.setAttribute("aria-pressed", String(rec.tags.includes(b.dataset.tag))));
+  el("takeNote").value = rec.note || "";
+}
+
+function syncCellTags() {
+  document.querySelectorAll(".cell").forEach(b => {
+    const rec = fb.takes[b.dataset.name];
+    b.classList.toggle("tagged", !!(rec && ((rec.tags && rec.tags.length) || (rec.note && rec.note.trim()))));
+  });
+}
+
+function formatFeedback() {
+  const lines = [`Owner feedback on ${DATA.title || "model"} (run ${NOW}):`];
+  if (fb.overall && fb.overall.trim()) lines.push(`Overall: ${fb.overall.trim()}`);
+  for (const t of DATA.takes) {
+    const rec = fb.takes[t.name];
+    if (!rec) continue;
+    const hasTags = rec.tags && rec.tags.length > 0;
+    const hasNote = rec.note && rec.note.trim();
+    if (!hasTags && !hasNote) continue;
+    const tags = hasTags ? `[${rec.tags.join(", ")}]` : "";
+    const note = hasNote ? ` ${rec.note.trim()}` : "";
+    lines.push(`- ${t.note} ${t.strength}: ${tags}${note}`.trim());
+  }
+  return lines.join("\n");
+}
+
+function clock() { return state.players[state.source] || state.players.take; }
+function noteMissing() {
+  const st = el("status");
+  if (state.take && !state.players[state.source]) {
+    const name = SOURCES.find(x => x[0] === state.source)[1];
+    st.textContent = `${state.take.note} ${state.take.strength} has no ${name}: silent. Press 1 for the recording.`;
+  } else st.textContent = "";
+}
+
+function shortCode(c) {
+  if (!c) return "OK";
+  return c.replace("ATTACK_PUNCH", "PUNCH").replace("HF_BURST", "HF").replace("UNWANTED_BUZZ", "BUZZ")
+    .replace("NASAL_SITAR", "NASAL").replace("EXTRA_RESONANCE", "LINE").replace("BAND_BALANCE", "BAND")
+    .replace("LATE_HF_ATTACK", "LATE-HF").replace("PRE_ONSET_LEAK", "PRE").replace("SWELL_CHIUV", "SWELL")
+    .replace("EARLY_DECAY", "DECAY").replace("WRONG_DECAY", "DECAY").replace("PITCH_ERROR", "PITCH");
+}
+
+function buildGrid() {
+  const body = el("grid");
+  for (const s of STRENGTHS) { const th = document.createElement("th"); th.scope = "col";
+    th.textContent = strengthName(s); el("strengths").appendChild(th); }
+  for (const note of notes) {
+    const tr = document.createElement("tr");
+    const th = document.createElement("th"); th.scope = "row"; th.textContent = note; tr.appendChild(th);
+    for (const s of STRENGTHS) {
+      const td = document.createElement("td"); const t = find(note, s);
+      if (!t) { td.innerHTML = '<div class="empty">—</div>'; tr.appendChild(td); continue; }
+      const b = document.createElement("button"); b.className = "cell"; b.type = "button";
+      b.dataset.name = t.name; b.setAttribute("aria-pressed", "false");
+      const rNow = t.runs[NOW] || {}, rWas = t.runs[WAS] || {};
+      if (rNow.audit) {
+        b.classList.add("v-" + rNow.audit.verdict);
+        b.innerHTML = `<span>${shortCode(rNow.audit.top_code)}</span>`;
+      } else if (COUNTED) {
+        b.innerHTML = `<span>${rNow.five ?? "–"}</span>` + (MANY ? `<span class="was">${runName(WAS)} ${rWas.five ?? "–"}</span>` : "");
+      } else {
+        b.innerHTML = "<span>▶</span>";
+      }
+      b.onclick = () => { select(t.name); play(); };
+      td.appendChild(b); tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  }
+  const seg = el("sources");
+  for (const [k, label] of SOURCES) {
+    const b = document.createElement("button"); b.type = "button"; b.textContent = label; b.dataset.k = k;
+    b.setAttribute("aria-pressed", String(k === state.source)); b.onclick = () => { setSource(k); play(); };
+    seg.appendChild(b);
+  }
+  syncCellTags();
+}
+
+function stopAll() { for (const a of Object.values(state.players)) { a.pause(); } }
+function select(name) {
+  const t = DATA.takes.find(x => x.name === name); if (!t) return;
+  stop(); state.players = {}; state.take = t;
+  for (const [k] of SOURCES) {
+    if (!t.files[k]) continue;
+    const a = new Audio(t.files[k]); a.preload = "auto"; a.volume = 0; a.onended = onEnded;
+    a.onerror = () => { el("status").textContent = `Could not load ${t.files[k]}.`; };
+    state.players[k] = a;
+  }
+  noteMissing();
+  document.querySelectorAll(".cell").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.name === name)));
+  el("dur").textContent = `${t.duration.toFixed(2)} s`;
+  readout(); syncSourceButtons(); syncTagger(); drawPos(0);
+}
+function current() { const a = clock(); return a ? a.currentTime : 0; }
+function setSource(k) { state.source = k; if (k !== "take") state.model = k; noteMissing(); syncSourceButtons(); readout(); }
+function syncSourceButtons() {
+  document.querySelectorAll("#sources button").forEach(b => {
+    b.setAttribute("aria-pressed", String(b.dataset.k === state.source));
+    b.classList.toggle("missing", !!state.take && !state.take.files[b.dataset.k]);
+  });
+}
+function play(from) {
+  if (!state.take) return;
+  stopAll();
+  const a = state.players[state.source]; if (!a) { state.playing = false; return; }
+  a.currentTime = from ?? 0; a.volume = +el("volume").value; a.play().catch(() => {});
+  state.playing = true;
+  document.querySelector('.cell[aria-pressed="true"]')?.classList.add("playing");
+  cancelAnimationFrame(state.raf); tick();
+}
+function stop() {
+  stopAll(); state.playing = false;
+  document.querySelectorAll(".cell.playing").forEach(b => b.classList.remove("playing"));
+  cancelAnimationFrame(state.raf);
+}
+function onEnded() { if (this !== clock()) return; if (state.playing && state.repeat) play(0); else stop(); }
+function tick() {
+  const vol = +el("volume").value;
+  const a = state.players[state.source]; if (a) a.volume = vol;
+  drawPos(current());
+  if (state.playing) state.raf = requestAnimationFrame(tick);
+}
+function drawPos(t) {
+  const d = state.take ? state.take.duration : 1;
+  el("fill").style.width = `${Math.min(100, 100 * t / d)}%`;
+  el("pos").textContent = `${t.toFixed(2)} s`;
+}
+function seek(ev) {
+  if (!state.take) return; const r = el("bar").getBoundingClientRect();
+  play(Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * state.take.duration);
+}
+
+const fmt = v => Math.abs(v) >= 1000 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toPrecision(3);
+function readout() {
+  const t = state.take, box = el("readout"); if (!t) { box.innerHTML = ""; return; }
+  const run = state.source === "take" ? state.model : state.source, r = t.files[run] ? t.runs[run] : null;
+  const which = NAMES[run] || (MANY ? `model ${run}` : "the model");
+  let html = `<h3>${t.note} ${strengthName(t.strength)}: ${which}`;
+  if (r && r.audit) html += ` <span class="pill ${r.audit.verdict}">${r.audit.verdict}</span>`;
+  else if (r && COUNTED && r.five != null) html += `, ${r.five} differences at 5× or more`;
+  html += `</h3>`;
+  if (r && r.audit && r.audit.findings && r.audit.findings.length) {
+    html += `<span class="label">Audit findings</span><ul>` +
+      r.audit.findings.map(f => `<li><strong>[${f.sev}] ${f.code}</strong>: ${f.msg}</li>`).join("") + `</ul>`;
+  }
+  const items = (r && r.top || []).map(f => `<li>${f.what}<span class="r">${f.where ? f.where + ": " : ""}${fmt(f.from)} → ${fmt(f.to)} ${f.unit === "×" ? "" : f.unit} (${f.x}×)</span></li>`).join("");
+  if (items) html += `<span class="label">Listener</span><ol>${items}</ol>`;
+  box.innerHTML = html;
+  pictures();
+}
+
+const VIEWS = [
+  ["spectrogram", "Spectrogram", "The model, the recording (Original) and the model minus the recording, over the whole note: red where the model is louder, blue where it is quieter, full colour at 24 dB."],
+  ["whole", "Whole note", "The whole note to −60 dB: the model's waveform, the recording's, and both their levels in dB, teal the model and orange the recording."],
+  ["onset", "Onset", "The strike's first six half-waves: the model, the recording, and both over each other."],
+  ["cycles", "Cycles", "Sixteen periods of the note: its pitch against the grid, the wave's shape, and the upper partials riding on it."],
+];
+let view = VIEWS[0][0];
+function pictures() {
+  const t = state.take, box = el("picbox"); if (!t) return;
+  const run = state.source === "take" ? state.model : state.source, v = VIEWS.find(x => x[0] === view);
+  const name = `${t.note} ${strengthName(t.strength)}`;
+  el("picnote").textContent = v[2];
+  document.querySelectorAll("#views button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === view)));
+  if (!t.files[run]) { box.innerHTML = `<div class="nopic">${name} has no model: no pictures.</div>`; return; }
+  const src = `images/${run}/${String(t.id).padStart(3, "0")}-${view}.png`;
+  box.innerHTML = `<a href="${src}" target="_blank" rel="noopener" title="Open full size"><img src="${src}" width="1560" height="736" alt="${name}: ${v[1].toLowerCase()} of the model and the recording"></a>`;
+}
+function setView(k) { view = k; pictures(); }
+for (const [k, label] of VIEWS) {
+  const b = document.createElement("button"); b.type = "button"; b.textContent = label; b.dataset.v = k;
+  b.setAttribute("aria-pressed", String(k === view)); b.onclick = () => setView(k);
+  el("views").appendChild(b);
+}
+function move(dn, ds) {
+  const t = state.take; if (!t) { select(DATA.takes[0].name); play(); return; }
+  let ni = notes.indexOf(t.note), si = STRENGTHS.indexOf(t.strength);
+  for (let k = 0; k < 6; k++) { ni = Math.max(0, Math.min(notes.length - 1, ni + dn)); si = Math.max(0, Math.min(STRENGTHS.length - 1, si + ds));
+    const x = find(notes[ni], STRENGTHS[si]); if (x) { select(x.name); play(); return; } }
+}
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+  if (e.code === "Space") { e.preventDefault(); stop(); }
+  else if (e.key === "x" || e.key === "X") { setSource(state.source === "take" ? state.model : "take"); play(); }
+  else if (/^[1-9]$/.test(e.key) && SOURCES[+e.key - 1]) { setSource(SOURCES[+e.key - 1][0]); play(); }
+  else if (e.key === "r" || e.key === "R") { state.repeat = !state.repeat; el("repeat").setAttribute("aria-pressed", String(state.repeat)); }
+  else if (e.key === "v" || e.key === "V") setView(VIEWS[(VIEWS.findIndex(x => x[0] === view) + 1) % VIEWS.length][0]);
+  else if (e.key === "ArrowUp") { e.preventDefault(); move(-1, 0); }
+  else if (e.key === "ArrowDown") { e.preventDefault(); move(1, 0); }
+  else if (e.key === "ArrowLeft") { e.preventDefault(); move(0, -1); }
+  else if (e.key === "ArrowRight") { e.preventDefault(); move(0, 1); }
+});
+el("repeat").onclick = () => { state.repeat = !state.repeat; el("repeat").setAttribute("aria-pressed", String(state.repeat)); };
+el("bar").addEventListener("pointerdown", seek);
+buildTagger();
+buildGrid();
+el("numkeys").innerHTML = SOURCES.map((s, i) => `<kbd>${i + 1}</kbd>`).join("") + " " +
+  SOURCES.map(s => s[1].replace("Model ", "")).join(", ").toLowerCase();
+select(DATA.takes[0].name);
+</script>
+</body>
+</html>

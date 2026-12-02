@@ -1,0 +1,44 @@
+# AGENTS.md — page
+
+Parent: [`../AGENTS.md`](../AGENTS.md)
+
+## Purpose
+
+The canonical MXM A/B listening page (`page.py` and `page.html`), promoted from
+`instruments/mxm-twf-synth/tools/` into `tools/mxm-tools/` (2026-12-02) so every product shares
+one listening bench, one hard pre-page audit gate, and one quick fault-tagging workflow.
+
+## Ownership
+
+- `page.py`: builds `<root>/page/` (`index.html`, `page-data.js`, loudness-matched 16-bit WAVs,
+  and the four `ab_plot.py` pictures when `mxm-drum-machine` is present in the workspace).
+- `page.html`: the listening bench UI (instant play-from-start on click, keyboard shortcuts,
+  audit verdict banner & cell badges, and one-click owner fault tagger copying structured feedback
+  for the agent / `owner_notes.tsv`).
+- `test_page.py`: synthetic unit tests verifying the pre-page `BLOCK` gate, `--allow-faults`
+  override banner, and `PASS` publishing.
+
+## Local Contracts
+
+- **Playback contract** (the owner, 2026-11-13 & 2026-11-20): pressing a take or a sound plays
+  that sound alone from its start (no Play button); every take plays at one A-weighted loudness
+  with sub-20 Hz stripped.
+- **Hard pre-page gate**: when `<root>/<newest_run>/audit.json` has `verdict == "BLOCK"`, `page.py`
+  refuses to publish (exits 2) unless `--allow-faults "<reason>"` is given, in which case the
+  reason and known faults are shown in a banner at the top of `page.html`.
+- **Backwards compatibility**: `instruments/mxm-twf-synth/tools/page.py` forwards here so all
+  existing scripts keep working unchanged.
+
+## Work Guidance
+
+- Extend this template rather than inventing a new HTML layout (workspace `AGENTS.md`).
+
+## Verification
+
+```bash
+python3 -m unittest discover -s tools/mxm-tools/page -v
+```
+
+## Child DOX Index
+
+None.

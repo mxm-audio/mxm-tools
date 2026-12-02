@@ -60,7 +60,7 @@ class Sheets(unittest.TestCase):
     def test_every_sheet_is_drawn_at_its_size_and_listed(self):
         names = ["hz-reference", "hz-candidate", "hz-difference", "f0-reference", "f0-candidate",
                  "f0-difference", "strike-reference", "strike-candidate", "strike-difference",
-                 "line-1", "line-2", "line-3", "level"]
+                 "line-1", "line-2", "line-3", "level", "attack-wave", "vel-diff"]
         for n in names:
             path = OUT / "sheets" / f"{n}.png"
             self.assertTrue(path.exists(), n)

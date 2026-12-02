@@ -25,6 +25,10 @@ empty: unpitched) and `group` (sounds that must agree: one note's strengths). It
   line-1, line-2, line-3   the level of the reference's strongest, second and third line (at least
       10 % apart) over the span, reference and candidate, to 60 dB under the reference's peak there
   level                    both sounds' broadband level on the reference's scale
+  attack-wave              first 25 ms overlaid time-domain waveform (normalized, reference orange,
+      candidate teal) with its >2 kHz envelope in the upper strip: catches strike shape & click
+  vel-diff                 when >=2 velocity rows exist: (loud minus soft) spectrogram for reference,
+      candidate, and their difference (makes missing velocity contrast or mf buzz unmistakable)
 
 (`--views` draws only the sheets it names: a large set compared on a few views, as the workspace's
 platform check compares the collection's renders across platforms), and `summary.txt`, printed too: per sound, the line its reference rings nearest its f0 and the
@@ -210,6 +214,28 @@ class Sound:
             out.append(np.sqrt(np.mean(seg ** 2)) if len(seg) else 0.0)
         return db(np.array(out))
 
+    def attack_wave(self, n_pts, ms=25.0):
+        """First `ms` ms from onset: (normalized waveform [-1..1], >2 kHz envelope in dB re peak)."""
+        n = max(int(ms * 1e-3 * self.rate), 8)
+        a = max(0, self.on - int(0.001 * self.rate))
+        seg = self.x[a:a + n]
+        if len(seg) < n:
+            seg = np.pad(seg, (0, n - len(seg)))
+        pk = float(np.max(np.abs(seg))) or 1.0
+        t_src = np.linspace(0.0, 1.0, len(seg))
+        t_dst = np.linspace(0.0, 1.0, n_pts)
+        wave = np.interp(t_dst, t_src, seg / pk)
+        # >2 kHz envelope via FFT high-pass
+        nfft = 1 << int(np.ceil(np.log2(max(len(seg), 32))))
+        spec = np.fft.rfft(seg / pk, nfft)
+        f = np.fft.rfftfreq(nfft, 1.0 / self.rate)
+        hp = np.fft.irfft(spec * (f >= 2000.0), nfft)[:len(seg)]
+        win = max(1, int(0.001 * self.rate))
+        cs = np.concatenate(([0.0], np.cumsum(hp * hp)))
+        rms = np.sqrt(np.maximum((cs[win:] - cs[:-win]) / win, 0.0))
+        env_db = db(np.interp(t_dst, np.linspace(0.0, 1.0, max(len(rms), 1)), rms if len(rms) else np.zeros(1)))
+        return wave, env_db
+
 
 def bank(spectrum, rate, on, freqs, times, q=Q):
     """|analytic band signal| of a Gaussian band (sigma f/q) at each of `freqs`, at `times` s from
@@ -362,6 +388,25 @@ class Sheet:
         stamp = f"0-{span:.2f} s" if span < 1 else f"0-{span:.1f} s"
         self.d.text((x1 - 6 * len(stamp) - 4, y1 - 13), stamp, fill=AXIS, font=FONTS["tiny"])
 
+    def wave_panel(self, c, r, ref_wave, ref_hf, cand_wave=None, cand_hf=None, ms=25.0):
+        """Split panel: top 35% = >2 kHz envelope (-60..0 dB), bottom 65% = overlaid waveform."""
+        x0, y0, x1, y1 = self.box(c, r)
+        self.d.rectangle([x0, y0, x1, y1], outline=GRIDC)
+        split = y0 + int(0.36 * (y1 - y0))
+        self.d.line([(x0, split), (x1, split)], fill=GRIDC)
+        mid = split + (y1 - split) * 0.5
+        self.d.line([(x0, mid), (x1, mid)], fill=GRIDC)
+        xs = x0 + np.arange(len(ref_wave)) / max(len(ref_wave) - 1, 1) * (x1 - x0)
+        for wave, hf, colour in ((ref_wave, ref_hf, REF_RGB), (cand_wave, cand_hf, CAND_RGB)):
+            if wave is None:
+                continue
+            y_hf = y0 + np.clip((-hf) / 60.0, 0.0, 1.0) * (split - y0 - 2) + 1
+            self.d.line(list(zip(xs.tolist(), y_hf.tolist())), fill=colour, width=1)
+            y_w = mid - np.clip(wave, -1.0, 1.0) * ((y1 - split) * 0.46)
+            self.d.line(list(zip(xs.tolist(), y_w.tolist())), fill=colour, width=1)
+        self.d.text((x0 + 3, y0 + 1), ">2k", fill=AXIS, font=FONTS["tiny"])
+        self.d.text((x1 - 32, y1 - 13), f"{ms:g} ms", fill=AXIS, font=FONTS["tiny"])
+
 
 def per_page(rows, cols):
     """Rows and columns on a page, and the panels' pitch (every page's the first's)."""
@@ -479,9 +524,12 @@ def run_set(args):
     for i in (1, 2, 3):
         view(f"line-{i}", f"The {ref_name.lower()}'s {['strongest', 'second', 'third'][i - 1]} line", fall_note)
     view("level", "Level", fall_note.replace("there", "loudest"))
+    view("attack-wave", "Attack waveform (0-25 ms)",
+         f"top: >2 kHz envelope (-60..0 dB), bottom: normalized wave; orange: {ref_name.lower()}, teal: {cand_name.lower()}")
 
     strike_freqs = near if all_pitched else hertz
     compare = {}
+    hz_maps = {}
     for e in entries:
         key = (e["row"], e["col"])
         maps = {}
@@ -500,6 +548,7 @@ def run_set(args):
                     p.mark(c, r, hertz, e["f0"])
                 if kind == "f0":
                     p.mark(c, r, wide, 1.0)
+        hz_maps[key] = {k: m["hz"] - np.nanmax(m["hz"]) for k, m in maps.items()}
         if "candidate" in maps:
             for kind in maps["candidate"]:
                 p, c, r = views[f"{kind}-difference"].at(*key)
@@ -527,12 +576,58 @@ def run_set(args):
         ref_level = e["ref"].level_db(t_own)
         p.graph(c, r, [(ref_level, REF_RGB), (e["cand"].level_db(t_own) if e["cand"] else None, CAND_RGB)],
                 np.max(ref_level), own)
+        p, c, r = views["attack-wave"].at(*key)
+        rw, rhf = e["ref"].attack_wave(max(w, 80))
+        cw, chf = e["cand"].attack_wave(max(w, 80)) if e["cand"] else (None, None)
+        p.wave_panel(c, r, rw, rhf, cw, chf)
 
         # Pitch: the line each sound rings at its f0.
         if e["f0"]:
             e["ref_line"] = e["ref"].line_near(e["f0"])
             e["cand_line"] = e["cand"].line_near(e["f0"]) if e["cand"] else None
         print("sheets:", e["row"], e["col"], file=sys.stderr)
+
+    # Velocity-contrast sheet (loud minus soft per note) when >=2 recognized dynamic rows exist.
+    dyn_order = ["ppp", "pp", "p", "soft", "mp", "med", "medium", "mf", "f", "loud", "ff", "fff"]
+    def dyn_rank(r):
+        s = r.strip().lower()
+        if s in dyn_order:
+            return dyn_order.index(s)
+        if s.startswith("v") and s[-1].isdigit():
+            digits = "".join(ch for ch in s if ch.isdigit())
+            return 100 + int(digits)
+        return None
+    vel_rows = sorted((r for r in rows if dyn_rank(r) is not None), key=dyn_rank)
+    if len(vel_rows) >= 2:
+        v_rows = [ref_name, cand_name, "Difference"] if have_cand else [ref_name]
+        v_cols = [col for col in cols if sum(1 for r in vel_rows if (r, col) in hz_maps) >= 2]
+        if v_cols:
+            vd = View("vel-diff", f"Velocity shift (loud minus soft)  ·  {title}",
+                      f"red: loud brighter than soft, blue: quieter, full at {DIFF_DB:g} dB; Difference = {cand_name} shift minus {ref_name} shift",
+                      v_rows, v_cols)
+            vw, vh = vd.pages[0].size()
+            v_hertz = np.exp(np.linspace(np.log(TOP_HZ), np.log(LOW_HZ), vh))
+            v_tlog = np.exp(np.linspace(np.log(0.0005), np.log(span), vw))
+            by_key = {(e["row"], e["col"]): e for e in entries}
+            for col in v_cols:
+                avail = [r for r in vel_rows if (r, col) in by_key]
+                e_lo, e_hi = by_key[(avail[0], col)], by_key[(avail[-1], col)]
+                r_lo = e_lo["ref"].bank(v_hertz, v_tlog)
+                r_hi = e_hi["ref"].bank(v_hertz, v_tlog)
+                r_lo_n = np.maximum(r_lo - np.nanmax(r_lo), FLOOR_DB)
+                r_hi_n = np.maximum(r_hi - np.nanmax(r_hi), FLOOR_DB)
+                p, c, r = vd.at(ref_name, col)
+                p.paste(c, r, diff_rgb(r_hi_n, r_lo_n))
+                if have_cand and e_lo["cand"] and e_hi["cand"]:
+                    c_lo = e_lo["cand"].bank(v_hertz, v_tlog)
+                    c_hi = e_hi["cand"].bank(v_hertz, v_tlog)
+                    c_lo_n = np.maximum(c_lo - np.nanmax(c_lo), FLOOR_DB)
+                    c_hi_n = np.maximum(c_hi - np.nanmax(c_hi), FLOOR_DB)
+                    p, c, r = vd.at(cand_name, col)
+                    p.paste(c, r, diff_rgb(c_hi_n, c_lo_n))
+                    p, c, r = vd.at("Difference", col)
+                    p.paste(c, r, diff_rgb(c_hi_n - c_lo_n, r_hi_n - r_lo_n))
+            views["vel-diff"] = vd
 
     report = []
     if pitched:
@@ -608,8 +703,10 @@ def run_set(args):
     log_where = lambda t: np.log(t / t_log[0]) / np.log(t_log[-1] / t_log[0])
     hz_fmt = lambda f: f"{f // 1000:g}k" if f >= 1000 else f"{f:g}"
     for name, v in views.items():
-        if name.startswith("hz-"):
-            v.each(lambda p: (p.freq_ticks(hertz, (50, 100, 200, 500, 1000, 2000, 5000, 10000), hz_fmt),
+        if name.startswith("hz-") or name == "vel-diff":
+            v_h = v.pages[0].size()[1]
+            v_freqs = hertz if name.startswith("hz-") else np.exp(np.linspace(np.log(TOP_HZ), np.log(LOW_HZ), v_h))
+            v.each(lambda p: (p.freq_ticks(v_freqs, (50, 100, 200, 500, 1000, 2000, 5000, 10000), hz_fmt),
                               p.time_ticks(log_ticks, log_where)))
         elif name.startswith("f0-"):
             v.each(lambda p: (p.freq_ticks(wide, (0.5, 1, 2, 4, 8, 16, 32), lambda q: f"{q:g}x"),
