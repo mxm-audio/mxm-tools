@@ -378,6 +378,58 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(rep_law_bad["verdict"], "BLOCK")
         self.assertEqual(rep_law_bad["owner_notes"][0]["status"], "FAIL")
 
+    def test_pre_release_press_thump_caught_even_when_anchor_moves(self):
+        # Candidate has a low-frequency finger-press thump 12 ms BEFORE the crisp HF release,
+        # which pulls find_anchor onto the press itself and hides it from naive pre-anchor checks.
+        fs = 48000
+        ref = synth_pluck(fs=fs, f0=110.0, click_gain=0.45, lead_s=0.06, seed=1)
+        cand = synth_pluck(fs=fs, f0=110.0, click_gain=0.45, lead_s=0.06, seed=2)
+        lead = int(0.06 * fs)
+        n_press = int(0.014 * fs)
+        tp = np.arange(n_press, dtype=np.float64) / fs
+        thump = 0.16 * np.sin(np.pi * tp / 0.014) * np.sin(2.0 * np.pi * 110.0 * tp)
+        cand[lead - n_press:lead] += thump
+        res = self._pair(ref, cand, f0=110.0, row="ff", col="A2")
+        codes = {f["code"] for f in res["findings"]}
+        self.assertIn("PRE_ONSET_LEAK", codes, f"Pre-release press thump should trigger PRE_ONSET_LEAK: {res['findings']}")
+
+    def test_sub_half_f0_rumble_line_not_flagged_as_missing_line(self):
+        # Reference on A5 (880 Hz) carries a strong 55 Hz mains/room hum (0.06x f0).
+        ref = synth_pluck(f0=880.0, dur=2.0, rumble_hz=55.0, rumble_gain=0.08, seed=1)
+        cand = synth_pluck(f0=880.0, dur=2.0, seed=2)
+        res = self._pair(ref, cand, f0=880.0, row="pp", col="A5")
+        codes = {f["code"] for f in res["findings"]}
+        self.assertNotIn("MISSING_LINE", codes, f"55 Hz room hum should not trigger MISSING_LINE: {res['findings']}")
+
+    def test_owner_notes_min_fail_and_progress_summary_and_zoom_alignment(self):
+        # 5 ff notes: 1 outlier fails -> min_fail=3 PASSes; 3 notes fail -> min_fail=3 FAILs.
+        notes_spec = [("A2", 110.0), ("B2", 123.47), ("C3", 130.81), ("D3", 146.83), ("E3", 164.81)]
+        e_one_bad, e_three_bad = [], []
+        for idx, (col, f0) in enumerate(notes_spec):
+            r_arr = synth_pluck(f0=f0, click_gain=0.50, lead_s=0.05, seed=100 + idx)
+            c1 = synth_pluck(f0=f0, click_gain=0.01 if idx == 0 else 0.50, lead_s=0.055, seed=200 + idx)
+            c3 = synth_pluck(f0=f0, click_gain=0.01 if idx < 3 else 0.50, lead_s=0.055, seed=300 + idx)
+            rp = write_wav_f32(self.dir / f"mf_r_{col}.wav", r_arr, 48000)
+            p1 = write_wav_f32(self.dir / f"mf_c1_{col}.wav", c1, 48000)
+            p3 = write_wav_f32(self.dir / f"mf_c3_{col}.wav", c3, 48000)
+            e_one_bad.append({"row": "ff", "col": col, "reference": str(rp), "candidate": str(p1), "f0": f0, "register": None})
+            e_three_bad.append({"row": "ff", "col": col, "reference": str(rp), "candidate": str(p3), "f0": f0, "register": None})
+
+        notes_tsv = self.dir / "mf_notes.tsv"
+        notes_tsv.write_text(
+            "ff-click\t\\bff$\tattack_burst\tband=5-12k,min_fail=3\tunder\t14\tbad\tgood\tff click count check\n",
+            encoding="utf-8",
+        )
+        rep3, looks3 = audit.run_audit(e_three_bad, self.dir / "out3", "three-bad", notes=notes_tsv, zooms=1)
+        rep1, _ = audit.run_audit(e_one_bad, self.dir / "out1", "one-bad", base=self.dir / "out3", notes=notes_tsv)
+        self.assertEqual(rep3["owner_notes"][0]["status"], "FAIL")
+        self.assertEqual(rep1["owner_notes"][0]["status"], "PASS")
+        # Progress MAE separates the better run from the worse run even when both BLOCK
+        self.assertLess(rep1["summary"]["burst_5_12k_mae_db"], rep3["summary"]["burst_5_12k_mae_db"])
+        # Aligned zoom image generated cleanly via sheets.py --ref-on / --cand-on
+        self.assertEqual(len(looks3), 2, f"Expected audit.md + 1 fault zoom, got {looks3}")
+        self.assertTrue(looks3[1].exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -736,7 +736,11 @@ def run_set(args):
 def run_zoom(args):
     ref_name, cand_name = args.names.split(",")
     ref = Sound(args.reference)
+    if args.ref_on is not None:
+        ref.on = max(0, min(len(ref.x) - 1, int(round(args.ref_on * 1e-3 * ref.rate))))
     cand = Sound(args.candidate) if args.candidate != "-" else None
+    if cand and args.cand_on is not None:
+        cand.on = max(0, min(len(cand.x) - 1, int(round(args.cand_on * 1e-3 * cand.rate))))
     rows = [ref_name, cand_name, "Difference"] if cand else [ref_name]
     title = f"{Path(args.reference).stem}: {args.start * 1000:g}-{args.end * 1000:g} ms, {args.lo:g}-{args.hi:g} Hz"
     sheet = Sheet(title, rows, [""], f"Gaussian bands sigma f/{args.q:g}; each file against its own loudest here, black {FLOOR_DB:g} dB")
@@ -787,6 +791,8 @@ def main(argv=None):
     z.add_argument("--f0", type=float)
     z.add_argument("--q", type=float, default=Q)
     z.add_argument("--names", default="Recording,Model")
+    z.add_argument("--ref-on", type=float, help="override reference onset time (ms) for exact audit alignment")
+    z.add_argument("--cand-on", type=float, help="override candidate onset time (ms) for exact audit alignment")
     args = ap.parse_args(argv)
     if args.cmd == "set":
         run_set(args)

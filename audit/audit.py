@@ -81,6 +81,7 @@ PHASES = [
 # Audibility & gate thresholds (dB / ms / cents / ratio).
 FLOOR_REL_DB = -45.0          # Ignore bands >45 dB below the take's peak in that phase
 HISS_MARGIN_DB = 6.0          # Reference band within 6 dB of its end-floor counts as hiss
+LAW_MIN_HIQR_DB = 2.0         # Floor on neighbour-law spread so tight/floor-clamped pools stay fair
 BAND_WARN_DB = 6.0
 BAND_BLOCK_DB = 11.0
 REG_BAND_WARN_DB = 5.0        # Systematic register-wide bias is noticeable sooner than one note
@@ -660,6 +661,9 @@ def find_extra_lines(
         found = []
         for p in peaks:
             hz = float(f_m[p])
+            # Room hum/rumble below 0.5*f0 in a recording is never a missing musical line
+            if who == "take" and f0 and f0 > 0 and hz < 0.5 * f0:
+                continue
             span = max(6, int(max(30.0, hz * 0.08) / df_m))
             med = float(np.median(mine[max(0, p - span):min(len(mine), p + span + 1)]))
             if mine[p] - med < EXTRA_LINE_OVER_DB:
@@ -796,6 +800,48 @@ def attack_metrics(
     }
 
 
+def pre_release_thump_db(x: np.ndarray, anchor: int, fs: int) -> tuple[float, float] | None:
+    """Measure broadband level 15..2 ms before the steepest 2-20 kHz release step (dB re 0..5 ms post-step peak).
+
+    Catches finger-press / pre-release thumps that precede the HF release even when find_anchor lands on
+    the press or on the release. Returns (pre_bb_re_post_db, step_re_anchor_ms) or None if no sharp
+    >=8 dB HF release step exists or pre-roll before the step is <15 ms.
+    """
+    s0 = max(0, anchor - int(0.045 * fs))
+    s1 = min(len(x), anchor + int(0.060 * fs))
+    seg = x[s0:s1]
+    if len(seg) < int(0.025 * fs):
+        return None
+    w = max(1, int(0.001 * fs))
+    h = max(1, int(0.0005 * fs))
+    hp = bandpass_fft(seg, fs, 2000.0, min(20000.0, 0.46 * fs))
+    eh = db(short_rms(hp, w, h))
+    eb = db(short_rms(seg, w, h))
+    if len(eh) < 40:
+        return None
+    anc_i = int(round((anchor - s0) / h))
+    lo_i = max(4, anc_i - int(round(0.025 / (h / fs))))
+    hi_i = min(len(eh) - int(round(0.006 / (h / fs))), anc_i + int(round(0.035 / (h / fs))))
+    if hi_i <= lo_i:
+        return None
+    d = eh[lo_i:hi_i] - eh[lo_i - 4:hi_i - 4]  # 2 ms rise in dB
+    rel_idx = int(np.argmax(d))
+    if float(d[rel_idx]) < 8.0:
+        return None
+    i = lo_i + rel_idx
+    n_pre0 = i - int(round(0.015 / (h / fs)))
+    n_pre1 = i - int(round(0.002 / (h / fs)))
+    n_post1 = min(len(eb), i + int(round(0.005 / (h / fs))) + 1)
+    if n_pre0 < 0 or n_pre1 <= n_pre0 or n_post1 <= i:
+        return None
+    if float(np.max(eh[i:n_post1])) < float(np.max(eb)) - 72.0:
+        return None
+    pre_bb = float(db_pow(np.mean(10.0 ** (eb[n_pre0:n_pre1] / 10.0))))
+    post_bb = float(np.max(eb[i:n_post1]))
+    step_ms = (s0 + i * h - anchor) / fs * 1000.0
+    return pre_bb - post_bb, step_ms
+
+
 # -------------------------------------------------------------------------------------------------
 # Single-take analysis
 # -------------------------------------------------------------------------------------------------
@@ -866,6 +912,7 @@ def audit_pair(
 
     pre_r = pre_onset_rel(xr, ar, fsr)
     pre_c = pre_onset_rel(xc_m, ac, fsc)
+    pre_flagged = False
     if not take_cut and pre_c is not None and pre_c > -36.0:
         if pre_r is not None:
             pre_diff = pre_c - pre_r
@@ -881,6 +928,7 @@ def audit_pair(
                     f_lo=100.0,
                     f_hi=10000.0,
                 )
+                pre_flagged = True
         elif pre_c > -26.0:
             # Reference file was trimmed tight at onset (no pre-roll): only flag loud pre-onset ticks
             sev = "BLOCK" if pre_c > -18.0 else "WARN"
@@ -892,6 +940,39 @@ def audit_pair(
                 t0=-0.03,
                 t1=0.02,
                 f_lo=100.0,
+                f_hi=10000.0,
+            )
+            pre_flagged = True
+
+    # Pre-release thump check anchored on the steepest 2-20 kHz release step (catches finger-press lead-in
+    # that fools find_anchor; requires pre_bb < -2 dB so late-HF attacks aren't double-counted)
+    pr_c = pre_release_thump_db(xc_m, ac, fsc)
+    pr_r = None if take_cut else pre_release_thump_db(xr, ar, fsr)
+    if not pre_flagged and pr_c is not None and -18.0 < pr_c[0] < -2.0:
+        if pr_r is not None:
+            pr_diff = pr_c[0] - pr_r[0]
+            if pr_diff >= 8.0:
+                sev = "BLOCK" if (pr_c[0] > -12.0 and pr_diff >= 12.0) else "WARN"
+                add(
+                    "PRE_ONSET_LEAK",
+                    sev,
+                    f"Pre-release thump before 2-20 kHz step: {pr_c[0]:.1f} vs take {pr_r[0]:.1f} dB re release peak ({pr_diff:+.1f} dB)",
+                    diff_db=round(pr_diff, 1),
+                    t0=-0.025,
+                    t1=0.02,
+                    f_lo=40.0,
+                    f_hi=10000.0,
+                )
+        elif pr_c[0] > -16.0:
+            sev = "BLOCK" if pr_c[0] > -12.0 else "WARN"
+            add(
+                "PRE_ONSET_LEAK",
+                sev,
+                f"Pre-release thump before 2-20 kHz step: {pr_c[0]:.1f} dB re release peak (expected <-20 dB)",
+                diff_db=round(pr_c[0] + 20.0, 1),
+                t0=-0.025,
+                t1=0.02,
+                f_lo=40.0,
                 f_hi=10000.0,
             )
 
@@ -1623,8 +1704,9 @@ def apply_neighbour_law(
             law_ref["punch_hiqr_db"] = round(p_hiqr, 2)
             if "punch_db" in ac:
                 p_diff = ac["punch_db"] - p_med
-                w_thr = max(PUNCH_WARN_DB, 1.5 * p_hiqr + 2.0)
-                b_thr = max(PUNCH_BLOCK_DB, 2.0 * p_hiqr + 4.0)
+                eff_hiqr = max(LAW_MIN_HIQR_DB, p_hiqr)
+                w_thr = max(PUNCH_WARN_DB, 1.5 * eff_hiqr + 2.0)
+                b_thr = max(PUNCH_BLOCK_DB, 2.0 * eff_hiqr + 4.0)
                 if abs(p_diff) >= w_thr:
                     sev = "BLOCK" if abs(p_diff) >= b_thr else "WARN"
                     word = "too punchy/clicky" if p_diff > 0 else "missing attack punch"
@@ -1651,8 +1733,9 @@ def apply_neighbour_law(
             law_ref[key] = round(b_med, 2)
             if key in ac:
                 b_diff = ac[key] - b_med
-                w_thr = max(ATTACK_BURST_WARN_DB, 1.5 * b_hiqr + 2.0)
-                b_thr = max(ATTACK_BURST_BLOCK_DB, 2.0 * b_hiqr + 4.0)
+                eff_hiqr = max(LAW_MIN_HIQR_DB, b_hiqr)
+                w_thr = max(ATTACK_BURST_WARN_DB, 1.5 * eff_hiqr + 2.0)
+                b_thr = max(ATTACK_BURST_BLOCK_DB, 2.0 * eff_hiqr + 4.0)
                 if abs(b_diff) >= w_thr:
                     sev = "BLOCK" if abs(b_diff) >= b_thr else "WARN"
                     word = "too harsh/bright" if b_diff > 0 else "missing attack click/snap"
@@ -1676,8 +1759,9 @@ def apply_neighbour_law(
             law_ref["nasal_db"] = round(n_med, 2)
             if nc_db is not None:
                 ndiff = nc_db - n_med
-                w_thr = max(NASAL_WARN_DB, 1.5 * n_hiqr + 2.0)
-                b_thr = max(NASAL_BLOCK_DB, 2.0 * n_hiqr + 4.0)
+                eff_hiqr = max(LAW_MIN_HIQR_DB, n_hiqr)
+                w_thr = max(NASAL_WARN_DB, 1.5 * eff_hiqr + 2.0)
+                b_thr = max(NASAL_BLOCK_DB, 2.0 * eff_hiqr + 4.0)
                 if ndiff >= w_thr:
                     sev = "BLOCK" if ndiff >= b_thr else "WARN"
                     add_f(
@@ -1725,16 +1809,22 @@ def apply_neighbour_law(
                     continue
                 l_med, l_hiqr = stat
                 law_bt[pkey][bkey] = round(l_med, 2)
+                if l_med <= FLOOR_REL_DB + 2.0 and cand_v <= FLOOR_REL_DB + 2.0:
+                    t["band_time"][pkey][bkey] = None
+                    continue
                 diff = cand_v - l_med
                 is_masked = bool(bt_masked.get(pkey, {}).get(bkey))
+                if f0_use and f0_use > 0 and pkey in ("early", "ring", "tail") and fhi <= 0.72 * f0_use:
+                    is_masked = True
                 if f0_use and f0_use > 0 and pkey in ("ring", "tail") and fhi <= 0.95 * f0_use:
                     is_masked = True
                 if is_masked and diff < 0.0:
                     t["band_time"][pkey][bkey] = 0.0
                     continue
                 t["band_time"][pkey][bkey] = round(diff, 2)
-                w_thr = max(BAND_WARN_DB, 1.5 * l_hiqr + 2.0)
-                b_thr = max(BAND_BLOCK_DB, 2.0 * l_hiqr + 4.0)
+                eff_hiqr = max(LAW_MIN_HIQR_DB, l_hiqr)
+                w_thr = max(BAND_WARN_DB, 1.5 * eff_hiqr + 2.0)
+                b_thr = max(BAND_BLOCK_DB, 2.0 * eff_hiqr + 4.0)
                 if abs(diff) >= w_thr:
                     eff = (abs(diff) - w_thr + 1.0) * (0.5 if bkey == "air" else 1.0)
                     if eff > worst_bt[0]:
@@ -1966,7 +2056,7 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict]) -> list[dict]:
       punch        -                       (cand - ref/law <1.6kHz peak/ring dB)
       buzz         window=attack|ring,band=1-5k|5-12k
       nasal        -                       (cand - ref/law h3-8/h1-2 dB)
-    Optional param: agg=worst|median (default worst; use agg=median for single-take corpora with outlier takes).
+    Optional param: agg=worst|median (default worst), min_fail=N (default 1; fail when >=N matched takes exceed limit).
     expect: over (val <= +limit), under (val >= -limit), both (|val| <= limit)
     """
     results = []
@@ -1981,6 +2071,7 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict]) -> list[dict]:
         limit = float(limit_s)
         params = dict(kv.split("=", 1) for kv in params_s.split(",") if "=" in kv)
         agg = params.get("agg", "worst").strip().lower()
+        min_fail = max(1, int(params.get("min_fail", "1")))
 
         matched = [t for t in takes if match_pat == "*" or re.search(match_pat, t["label"], re.I)]
         if not matched:
@@ -2050,22 +2141,24 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict]) -> list[dict]:
                 ok = abs(val) <= limit
         else:
             if expect == "over":
-                lbl, val = max(vals, key=lambda x: x[1])
-                ok = val <= limit
+                failing = [x for x in vals if x[1] > limit]
+                worst_lbl, val = max(vals, key=lambda x: x[1])
             elif expect == "under":
-                lbl, val = min(vals, key=lambda x: x[1])
-                ok = val >= -limit
+                failing = [x for x in vals if x[1] < -limit]
+                worst_lbl, val = min(vals, key=lambda x: x[1])
             else:
-                lbl, val = max(vals, key=lambda x: abs(x[1]))
-                ok = abs(val) <= limit
+                failing = [x for x in vals if abs(x[1]) > limit]
+                worst_lbl, val = max(vals, key=lambda x: abs(x[1]))
+            ok = len(failing) < min_fail
+            lbl = f"{len(failing)}/{len(vals)} (worst {worst_lbl})" if min_fail > 1 else worst_lbl
 
         results.append({
             "id": nid,
             "status": "PASS" if ok else "FAIL",
-            "agg": agg,
+            "agg": f"min_fail={min_fail}" if (agg != "median" and min_fail > 1) else agg,
             "worst_take": lbl,
             "value": round(val, 1),
-            "expect": f"{expect} {limit:g}",
+            "expect": f"{expect} {limit:g}" + (f" (min_fail={min_fail})" if min_fail > 1 and agg != "median" else ""),
             "words": owner_words,
         })
     return results
@@ -2159,6 +2252,9 @@ def make_fault_zooms(takes: list[dict], out_dir: Path, count: int) -> list[Path]
             "--from", f"{t0:g}", "--to", f"{t1:g}",
             "--lo", f"{lo:g}", "--hi", f"{hi:g}",
         ]
+        anc = t.get("anchor_ms")
+        if anc and len(anc) == 2 and anc[0] is not None and anc[1] is not None:
+            cmd += ["--ref-on", f"{anc[0]:g}", "--cand-on", f"{anc[1]:g}"]
         f0 = t.get("pitch", {}).get("f0_ref") or t.get("pitch", {}).get("f0_nom")
         if f0:
             cmd += ["--f0", f"{f0:g}"]
@@ -2170,6 +2266,37 @@ def make_fault_zooms(takes: list[dict], out_dir: Path, count: int) -> list[Path]
     return paths
 
 
+def compute_summary_metrics(takes: list[dict]) -> dict[str, float | None]:
+    """Compact scalar progress metrics (MAE dB) so two BLOCKing runs can be compared at a glance."""
+    bt_abs, punch_abs, burst_abs, buzz_pos = [], [], [], []
+    for t in takes:
+        for pkey in ("impact", "attack", "early", "ring"):
+            for bkey, v in (t.get("band_time", {}).get(pkey) or {}).items():
+                if bkey != "air" and v is not None and math.isfinite(v):
+                    bt_abs.append(abs(v))
+        ac = t.get("attack", {}).get("cand", {})
+        ar = t.get("attack", {}).get("ref", {})
+        lr = t.get("law_ref", {})
+        for key, bucket in (("punch_db", punch_abs), ("burst_5_12k_re_ring_db", burst_abs)):
+            if key not in ac:
+                continue
+            ref_v = lr.get(key)
+            if ref_v is None and not t.get("take_cut"):
+                ref_v = ar.get(key)
+            if ref_v is not None and math.isfinite(ref_v):
+                bucket.append(abs(ac[key] - ref_v))
+        bz = t.get("buzz", {}).get("attack_1-5k_off_diff_db")
+        if bz is not None and math.isfinite(bz):
+            buzz_pos.append(max(0.0, bz))
+    m = lambda xs: round(float(np.mean(xs)), 1) if xs else None
+    return {
+        "band_mae_db": m(bt_abs),
+        "punch_mae_db": m(punch_abs),
+        "burst_5_12k_mae_db": m(burst_abs),
+        "buzz_1_5k_excess_db": m(buzz_pos),
+    }
+
+
 def render_markdown(report: dict, base_diff: list[str]) -> str:
     law = report.get("law") or {}
     law_note = ""
@@ -2177,6 +2304,16 @@ def render_markdown(report: dict, base_diff: list[str]) -> str:
         law_note = f" *(neighbour law ±{law['semitones']:g} st, pool={law['pool_size']} uncut takes)*"
     cut_takes = sum(1 for t in report["takes"] if t.get("take_cut"))
     cut_note = f"; {cut_takes} cut takes" if cut_takes else ""
+    sm = report.get("summary") or {}
+    s_parts = []
+    if sm.get("band_mae_db") is not None:
+        s_parts.append(f"band MAE {sm['band_mae_db']:.1f} dB")
+    if sm.get("punch_mae_db") is not None:
+        s_parts.append(f"punch MAE {sm['punch_mae_db']:.1f} dB")
+    if sm.get("burst_5_12k_mae_db") is not None:
+        s_parts.append(f"5-12k burst MAE {sm['burst_5_12k_mae_db']:.1f} dB")
+    if sm.get("buzz_1_5k_excess_db") is not None:
+        s_parts.append(f"buzz 1-5k +{sm['buzz_1_5k_excess_db']:.1f} dB")
     lines = [
         f"# Audio Audit: {report['title']}",
         "",
@@ -2185,8 +2322,10 @@ def render_markdown(report: dict, base_diff: list[str]) -> str:
         f"({report['counts']['block_takes']} BLOCK, {report['counts']['warn_takes']} WARN, "
         f"{report['counts']['pass_takes']} PASS; "
         f"{len(report['set_findings'])} set-level findings{cut_note}).{law_note}",
-        "",
     ]
+    if s_parts:
+        lines.append("**Progress MAE:** " + " · ".join(s_parts))
+    lines.append("")
     if report["set_findings"]:
         lines += ["## Set-Level & Register Findings (fix these first)", ""]
         for f in report["set_findings"]:
@@ -2297,6 +2436,13 @@ def diff_against_base(report: dict, base_path: Path) -> list[str]:
         f"BLOCK takes {base['counts']['block_takes']} → **{report['counts']['block_takes']}**, "
         f"WARN takes {base['counts']['warn_takes']} → **{report['counts']['warn_takes']}**."
     ]
+    bs, rs = base.get("summary") or {}, report.get("summary") or {}
+    deltas = []
+    for k, lbl in (("band_mae_db", "band MAE"), ("punch_mae_db", "punch MAE"), ("burst_5_12k_mae_db", "5-12k burst MAE")):
+        if bs.get(k) is not None and rs.get(k) is not None:
+            deltas.append(f"{lbl} {bs[k]:.1f} → **{rs[k]:.1f} dB**")
+    if deltas:
+        lines.append("Metrics: " + " · ".join(deltas))
     b_map = {t["label"]: t for t in base.get("takes", [])}
     rank = {"PASS": 0, "WARN": 1, "BLOCK": 2}
     worse, better = [], []
@@ -2367,6 +2513,7 @@ def run_audit(
         "title": title,
         "verdict": verdict,
         "law": law_meta,
+        "summary": compute_summary_metrics(takes),
         "counts": {
             "takes": len(takes),
             "block_takes": block_takes,
@@ -2446,9 +2593,20 @@ def main(argv: list[str] | None = None) -> int:
         law_corpus=args.law_corpus,
         law_cache=args.law_cache,
     )
+    sm = report.get("summary") or {}
+    sm_str = ""
+    if sm.get("band_mae_db") is not None or sm.get("burst_5_12k_mae_db") is not None:
+        parts = []
+        if sm.get("band_mae_db") is not None:
+            parts.append(f"band {sm['band_mae_db']:.1f}")
+        if sm.get("punch_mae_db") is not None:
+            parts.append(f"punch {sm['punch_mae_db']:.1f}")
+        if sm.get("burst_5_12k_mae_db") is not None:
+            parts.append(f"5-12k {sm['burst_5_12k_mae_db']:.1f}")
+        sm_str = " | MAE(dB): " + ", ".join(parts)
     print(f"AUDIT {report['title']}: {report['verdict']} "
           f"({report['counts']['block_takes']} BLOCK, {report['counts']['warn_takes']} WARN, "
-          f"{report['counts']['pass_takes']} PASS / {report['counts']['takes']} takes)")
+          f"{report['counts']['pass_takes']} PASS / {report['counts']['takes']} takes){sm_str}")
     for f in report["set_findings"][:8]:
         print(f"  [{f['severity']}] {f['code']}: {f['msg']}")
     for p in look_paths:
