@@ -31,6 +31,7 @@ import numpy as np
 import audit
 import ab_strip
 import play_smoke
+import vet_corpus
 
 
 def write_wav_f32(path: Path, x: np.ndarray, fs: int) -> Path:
@@ -482,6 +483,55 @@ class AuditTests(unittest.TestCase):
             if f["code"] == "REGISTER_BREAKDOWN" and f["band"] == "sub_body" and f["severity"] == "BLOCK"
         ]
         self.assertTrue(cab_blocks, f"Expected sub-f0 cabinet excess BLOCK, got {rep['set_findings']}")
+
+    def test_vet_corpus_quarantines_cut_and_outlier_and_picks_medoids(self):
+        corpus_dir = self.dir / "raw_corpus"
+        corpus_dir.mkdir()
+        # 7 chromatic-ish notes across E3..Bb3 at mf:
+        # - E3 has a CUT take (sample 0) AND a clean take
+        # - G3 is a freak OUTLIER pull (+huge punch & click)
+        # - Remaining 5 are clean consistent takes
+        notes_spec = [
+            ("E3", 164.81), ("F3", 174.61), ("Gb3", 185.00),
+            ("G3", 196.00), ("Ab3", 207.65), ("A3", 220.00), ("Bb3", 233.08),
+        ]
+        for idx, (col, f0) in enumerate(notes_spec):
+            is_outlier = (col == "G3")
+            arr = synth_pluck(
+                f0=f0,
+                brightness=1.0,
+                click_gain=2.5 if is_outlier else 0.25,
+                punch_gain=5.5 if is_outlier else 0.4,
+                seed=900 + idx,
+            )
+            write_wav_f32(corpus_dir / f"Guitar.mf.sulD.mono.{col}.wav", arr, 48000)
+        # Add an extra CUT take of E3 (starts mid-waveform)
+        full_e3 = synth_pluck(f0=164.81, brightness=1.0, click_gain=0.25, punch_gain=0.4, lead_s=0.05, seed=999)
+        cut_e3 = full_e3[int(0.05 * 48000) + 40:]
+        write_wav_f32(corpus_dir / "Guitar.mf.sulA.mono.E3.wav", cut_e3, 48000)
+
+        out_dir = self.dir / "vet_out"
+        rep, md_path = vet_corpus.run_vet(corpus_dir, out_dir, title="synthetic-corpus", medoid_step=3)
+        self.assertTrue(md_path.exists())
+        self.assertEqual(rep["counts"]["cut"], 1, rep["takes"])
+        self.assertGreaterEqual(rep["counts"]["outlier"], 1, rep["takes"])
+        by_name = {t["name"]: t for t in rep["takes"]}
+        self.assertEqual(by_name["Guitar.mf.sulA.mono.E3.wav"]["status"], "CUT")
+        self.assertEqual(by_name["Guitar.mf.sulA.mono.E3.wav"]["weight"], 0.0)
+        self.assertEqual(by_name["Guitar.mf.sulD.mono.G3.wav"]["status"], "OUTLIER")
+        self.assertLess(by_name["Guitar.mf.sulD.mono.G3.wav"]["weight"], 0.3)
+        # Medoids must never pick CUT or OUTLIER takes
+        med_names = {Path(m["reference"]).name for m in rep["medoids"]}
+        self.assertNotIn("Guitar.mf.sulA.mono.E3.wav", med_names)
+        self.assertNotIn("Guitar.mf.sulD.mono.G3.wav", med_names)
+        self.assertGreaterEqual(len(med_names), 2)
+        # Smooth law curve exists for mf across E3..Bb3 (MIDI 52..58)
+        self.assertIn("mf", rep["law_curves"])
+        self.assertIn("55", rep["law_curves"]["mf"]["notes"])
+        # vetted_manifest.tsv is directly loadable by audit.load_law_corpus
+        vetted_tsv = out_dir / "vetted_manifest.tsv"
+        corpus_recs = audit.load_law_corpus(vetted_tsv)
+        self.assertEqual(len(corpus_recs), rep["counts"]["clean"])
 
 
 if __name__ == "__main__":

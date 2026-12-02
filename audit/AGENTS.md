@@ -28,10 +28,15 @@ before an A/B listening page reaches the owner (2026-12-02).
 - `play_smoke.py`: Tier-2 real-play smoke check on rendered plugin presets (`scale.wav`,
   `vel_ramp.wav`, `chord.wav`, `release.wav` or single WAV): clipping, DC, runaway/stuck tail,
   flat velocity timbre, dark default filter, register level jumps, weak damper release.
+- `vet_corpus.py`: corpus hygiene, Huber outlier weighting, smooth `(note, dynamic)` Gaussian-kernel
+  law curves, and medoid A/B selector for inconsistent human-recorded datasets. Scans any WAV folder
+  or TSV manifest and writes `corpus_vet.md` (`LOOK:`), `corpus_vet.json`, `vetted_manifest.tsv`
+  (CLEAN takes + Huber weights, directly consumable by `audit.py --law-corpus`), and
+  `medoid_takes.tsv` (cleanest law-representative A/B listening picks).
 - `test_audit.py`: synthetic ground-truth unit tests (never recordings) proving every detector,
   mixed sample rates, hiss/rumble masking, cut-take handling, pluck-notch immunity, stiffness
-  tracking, pre-release press-thump detection, neighbour-law mode, `min_fail`, `ab_strip.py`, and
-  `play_smoke.py`.
+  tracking, pre-release press-thump detection, neighbour-law mode, `min_fail`, `vet_corpus.py`,
+  `ab_strip.py`, and `play_smoke.py`.
 
 ## Local Contracts
 
