@@ -806,7 +806,7 @@ def attack_metrics(
 
 
 def pre_release_thump_db(x: np.ndarray, anchor: int, fs: int) -> tuple[float, float] | None:
-    """Measure broadband level 15..2 ms before the steepest 2-20 kHz release step (dB re 0..5 ms post-step peak).
+    """Measure broadband level 15..2 ms before the 2-20 kHz release step (dB re 0..5 ms post-step peak).
 
     Catches finger-press / pre-release thumps that precede the HF release even when find_anchor lands on
     the press or on the release. Returns (pre_bb_re_post_db, step_re_anchor_ms) or None if no sharp
@@ -830,10 +830,17 @@ def pre_release_thump_db(x: np.ndarray, anchor: int, fs: int) -> tuple[float, fl
     if hi_i <= lo_i:
         return None
     d = eh[lo_i:hi_i] - eh[lo_i - 4:hi_i - 4]  # 2 ms rise in dB
-    rel_idx = int(np.argmax(d))
-    if float(d[rel_idx]) < 8.0:
+    # The release: the first 2 ms rise of 8 dB or more that lifts 2-20 kHz to within 20 dB of the window's peak
+    # within 2 ms. A fret graze or tick during the press rises as steeply, or more, but stays far under it (a model's
+    # ff press grazes, 55-60 dB under its note and 26-31 under its release's 2-20 kHz, were taken for the release and
+    # the press for a thump, 2026-12-03); a click-free attack's later pitch-period bursts rise as steeply too.
+    n2 = int(round(0.002 / (h / fs)))
+    hf_top = float(np.max(eh[lo_i:min(len(eh), hi_i + n2)]))
+    reach = np.array([np.max(eh[k:min(len(eh), k + n2 + 1)]) for k in range(lo_i, hi_i)])
+    ok = np.flatnonzero((d >= 8.0) & (reach >= hf_top - 20.0))
+    if len(ok) == 0:
         return None
-    i = lo_i + rel_idx
+    i = lo_i + int(ok[0])
     n_pre0 = i - int(round(0.015 / (h / fs)))
     n_pre1 = i - int(round(0.002 / (h / fs)))
     n_post1 = min(len(eb), i + int(round(0.005 / (h / fs))) + 1)

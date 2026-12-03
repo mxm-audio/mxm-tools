@@ -394,6 +394,30 @@ class AuditTests(unittest.TestCase):
         codes = {f["code"] for f in res["findings"]}
         self.assertIn("PRE_ONSET_LEAK", codes, f"Pre-release press thump should trigger PRE_ONSET_LEAK: {res['findings']}")
 
+    def test_thump_check_anchors_on_the_release_not_a_fret_graze(self):
+        # A clean model's ff press: a slow low push 40 dB under the note for 25 ms, and a fret graze at 4 kHz 7 ms
+        # before the release, 52 dB under the note and ringing on into it. The graze rises from silence more steeply
+        # than the click-free release rises over its ring, and the release's later pitch-period bursts as steeply, but
+        # only the release's 2-20 kHz builds (over 3.5 ms) to near its peak first: the thump check must anchor there
+        # (it anchored on such grazes on a physical guitar's ff notes, 2026-12-03).
+        fs = 48000
+        cand = synth_pluck(fs=fs, f0=220.0, click_gain=0.0, lead_s=0.06, seed=2)  # no click, as the model's
+        lead = int(0.06 * fs)
+        pk = float(np.max(np.abs(cand)))
+        n_push = int(0.025 * fs)
+        tp = np.arange(n_push, dtype=np.float64) / fs
+        cand[lead - n_push:lead] += 10 ** (-40 / 20) * pk * np.sin(np.pi * tp / 0.025) * np.sin(2 * np.pi * 80.0 * tp)
+        g0 = lead - int(0.007 * fs)
+        tg = np.arange(lead - g0, dtype=np.float64) / fs
+        cand[g0:lead] += 10 ** (-52 / 20) * pk * np.exp(-tg / 0.01) * np.sin(2 * np.pi * 4000.0 * tg)
+        x = audit.strip_sub_audio(cand, fs)
+        a, _ = audit.find_anchor(x, fs)
+        res = audit.pre_release_thump_db(x, a, fs)
+        self.assertIsNotNone(res)
+        step_s = a / fs + res[1] / 1000.0
+        self.assertAlmostEqual(step_s, 0.0615, delta=0.002, msg=f"Thump check anchored at {step_s * 1e3:.1f} ms, not the release (60-63.5 ms)")
+        self.assertLess(res[0], -18.0, f"A quiet press reads as a thump: {res}")
+
     def test_sub_half_f0_rumble_line_not_flagged_as_missing_line(self):
         # Reference on A5 (880 Hz) carries a strong 55 Hz mains/room hum (0.06x f0).
         ref = synth_pluck(f0=880.0, dur=2.0, rumble_hz=55.0, rumble_gain=0.08, seed=1)

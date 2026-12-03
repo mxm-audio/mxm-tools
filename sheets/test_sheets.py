@@ -83,6 +83,27 @@ class Sheets(unittest.TestCase):
         line = next(l for l in self.text.splitlines() if l.strip().startswith("E4:"))
         self.assertRegex(line, r", 0\.\d c$")
 
+    def test_audit_onsets_time_both_files_from_their_anchors(self):
+        # The reference under hiss that crosses 1 % at its first sample, the candidate with a quiet lead-in:
+        # their 1 % onsets are tens of ms apart, their anchors are not.
+        ref, cand = OUT / "wav" / "on-ref.wav", OUT / "wav" / "on-cand.wav"
+        x = tone(220.0, 0.9)
+        write_wav(ref, np.concatenate([0.02 * np.random.default_rng(3).standard_normal(1323), x]))
+        lead = 0.012 * np.sin(2 * np.pi * 80 * np.arange(1323) / RATE)
+        write_wav(cand, np.concatenate([lead, x]))
+        entries = [{"reference": str(ref), "candidate": str(cand)},
+                   {"reference": str(OUT / "wav" / "A3-soft-ref.wav"), "candidate": str(OUT / "wav" / "A3-soft-cand.wav")}]
+        for e in entries:
+            e["ref"], e["cand"] = sheets.Sound(e["reference"]), sheets.Sound(e["candidate"])
+        kept = entries[1]["ref"].on
+        js = OUT / "audit.json"
+        js.write_text('{"takes": [{"reference": "%s", "candidate": "%s", "anchor_ms": [40.0, 40.0]}]}' % (ref, cand),
+                      encoding="utf-8")
+        self.assertEqual(sheets.audit_onsets(entries, js), 1)
+        want = round((0.040 - sheets.ONSET_LEAD) * RATE)
+        self.assertEqual((entries[0]["ref"].on, entries[0]["cand"].on), (want, want))
+        self.assertEqual(entries[1]["ref"].on, kept)
+
     def test_zoom_draws_one_region(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             sheets.main(["zoom", str(OUT / "wav" / "E4-soft-ref.wav"), str(OUT / "wav" / "E4-soft-cand.wav"),

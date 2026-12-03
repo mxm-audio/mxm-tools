@@ -44,11 +44,14 @@ time range and a band, f0's multiples marked.
 Levels are a constant-Q bank (Gaussian bands, sigma f/Q, Q 20 unless given), each file against its
 own loudest on the level sheets; a difference is the candidate minus the reference as they are,
 their loudness the caller's to match. Time zero is each file's onset, its first sample at 1 % of its
-peak. Needs numpy and Pillow; reads WAV (PCM 16, 24 or 32-bit, float 32 or 64; channels averaged).
+peak; with `--onsets audit.json`, a pair the audit anchored has both files' time zero at their transient
+anchors (`anchor_ms`) less ONSET_LEAD, so a recording's hiss or a model's quiet press can't move one of
+them by tens of milliseconds against the other. Needs numpy and Pillow; reads WAV (PCM 16, 24 or 32-bit, float 32 or 64; channels averaged).
 """
 
 import argparse
 import csv
+import json
 import sys
 from pathlib import Path
 
@@ -63,6 +66,8 @@ Q = 20.0
 FLOOR_DB, DIFF_DB, FALL_DB = -72.0, 24.0, 60.0
 TOP_HZ, LOW_HZ = 20000.0, 20.0
 ONSET = 0.01
+# With --onsets: each file's time zero this long before its audit anchor (the listening page's lead).
+ONSET_LEAD = 0.010
 # A line within this of f0 is the sound's own (the strongest there is read as its pitch).
 NEAR = 0.04
 # A candidate's line this far from its reference's, or a reference's from the f0 given, is flagged.
@@ -468,6 +473,26 @@ def read_manifest(path):
     return entries
 
 
+def audit_onsets(entries, path):
+    """Each pair the audit anchored (its audit.json's `takes`, matched by both paths) has its files' time zero
+    moved to their anchors less ONSET_LEAD; the rest keep the 1 % onset. Returns how many pairs moved."""
+    def key(p):
+        return str(Path(p).resolve()) if p else None
+    anchors = {}
+    for t in json.loads(Path(path).read_text(encoding="utf-8")).get("takes", []):
+        if t.get("anchor_ms") and t.get("reference") and t.get("candidate"):
+            anchors[(key(t["reference"]), key(t["candidate"]))] = t["anchor_ms"]
+    moved = 0
+    for e in entries:
+        a = anchors.get((key(e["reference"]), key(e["candidate"])))
+        if not a:
+            continue
+        for snd, ms in ((e["ref"], a[0]), (e["cand"], a[1])):
+            snd.on = max(0, min(len(snd.x) - 1, int(round((ms * 1e-3 - ONSET_LEAD) * snd.rate))))
+        moved += 1
+    return moved
+
+
 def ordered(values):
     seen = []
     for v in values:
@@ -490,6 +515,9 @@ def run_set(args):
     for e in entries:
         e["ref"] = Sound(e["reference"])
         e["cand"] = Sound(e["candidate"]) if e["candidate"] else None
+    if args.onsets:
+        print(f"time zero from {args.onsets}: {audit_onsets(entries, args.onsets)} of {len(entries)} pairs",
+              file=sys.stderr)
     span = args.span or float(np.clip(max(e["ref"].ring_s() for e in entries) * 1.05, 0.2, 10.0))
 
     _, _, pw, ph = per_page(rows, cols)
@@ -780,6 +808,7 @@ def main(argv=None):
     s.add_argument("--span", type=float, help="seconds the whole-sound views span (default: the longest ring)")
     s.add_argument("--views", type=lambda text: text.split(","),
                    help="only these sheets, by name (level,hz-difference): a large set compared on a few")
+    s.add_argument("--onsets", help="an audit.json: each pair it anchored timed from its anchors (less ONSET_LEAD)")
     z = sub.add_parser("zoom", help="one region of one pair, large")
     z.add_argument("reference")
     z.add_argument("candidate", help="a WAV, or - for the reference alone")

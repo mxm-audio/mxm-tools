@@ -37,7 +37,7 @@ before an A/B listening page reaches the owner (2026-12-02).
   and `medoid_takes.tsv` (cleanest law-representative A/B listening picks).
 - `test_audit.py`: synthetic ground-truth unit tests (never recordings) proving every detector,
   mixed sample rates, hiss/rumble masking, cut-take handling, pluck-notch immunity, stiffness
-  tracking, pre-release press-thump detection, neighbour-law mode, `min_fail`, `vet_corpus.py`,
+  tracking, pre-release press-thump detection (and its anchor on the release, not a fret graze), neighbour-law mode, `min_fail`, `vet_corpus.py`,
   `ab_strip.py`, and `play_smoke.py`.
 
 ## Local Contracts
@@ -53,8 +53,10 @@ before an A/B listening page reaches the owner (2026-12-02).
   skips normal integer harmonics over pluck-point comb notches unless the peak protrudes `>10 dB`
   above its own `n-1/n+1` neighbours; `estimate_partials_and_B` uses non-overlapping harmonic
   windows + Theil-Sen slope over partials `2..10` so string stiffness/notches never leak into
-  off-harmonic buzz; `pre_release_thump_db` anchors on the steepest `2-20 kHz` step to catch
-  finger-press lead-in even when it pulls the broadband anchor earlier.
+  off-harmonic buzz; `pre_release_thump_db` anchors on the first `2-20 kHz` step (`>=8 dB` in 2 ms)
+  that reaches within `20 dB` of the window's `2-20 kHz` peak, to catch finger-press lead-in even when it
+  pulls the broadband anchor earlier, and never to take a fret graze during the press (far under the
+  release) or a click-free attack's later pitch-period bursts for the release.
 - **No recordings or local paths committed**: `test_audit.py` uses purely synthetic ground truth.
 - **The Iron Rule**: whenever the owner reports an audible fault that `audit.py` did not flag as
   `WARN` or `BLOCK` on that run, add or calibrate the detector here (with a synthetic test in
