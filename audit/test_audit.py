@@ -587,6 +587,133 @@ class AuditTests(unittest.TestCase):
             self.assertTrue(t["body_mode_notes"], f"Expected body_mode_notes on {t['name']}")
         self.assertEqual(by_name["Guitar.ff.sulA.mono.G3.wav"]["status"], "OUTLIER")
 
+    def test_multi_pickup_stratification_in_vet_law_and_velocity(self):
+        # Multi-pickup headerless takes.tsv (col 8 = pickup) must stratify by "<pickup> <layer>"
+        # in vet_corpus, audit --law-corpus, and analyse_velocity_contrast without mixing pickups!
+        cdir = self.dir / "pickup_corpus"
+        cdir.mkdir()
+        rows = []
+        notes = [("A2", 110.0), ("B2", 123.47), ("C3", 130.81), ("D3", 146.83), ("E3", 164.81)]
+        for i, (note, f0) in enumerate(notes):
+            # Bridge pickup is bright (1.6), neck pickup is dark (0.45); both have mp and mf layers
+            for pickup, base_br in (("bridge", 1.5), ("neck", 0.45)):
+                for layer, mult, clk in (("mp", 0.5, 0.05), ("mf", 1.5, 0.45)):
+                    arr = synth_pluck(f0=f0, brightness=base_br * mult, click_gain=clk, seed=2000 + i)
+                    wav = write_wav_f32(cdir / f"{pickup}_{note}_{layer}.wav", arr, 48000)
+                    rows.append(f"{pickup}.{note}.{layer}\t{note}\t{layer}\t{wav}\t100\t0.0\tA2\t0\t{pickup}\t1")
+        manifest = cdir / "takes.tsv"
+        manifest.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+        rep, _ = vet_corpus.run_vet(manifest, self.dir / "pickup_vet", title="pickup-test")
+        for key in ("bridge mp", "bridge mf", "neck mp", "neck mf"):
+            self.assertIn(key, rep["law_curves"], f"Expected stratified law curve for '{key}'")
+        # Load directly from headerless takes.tsv AND from vetted_manifest.tsv
+        recs_raw = audit.load_law_corpus(manifest)
+        recs_vet = audit.load_law_corpus(self.dir / "pickup_vet" / "vetted_manifest.tsv")
+        self.assertEqual({r["row"] for r in recs_raw}, {"bridge mp", "bridge mf", "neck mp", "neck mf"})
+        self.assertEqual({r["row"] for r in recs_vet}, {"bridge mp", "bridge mf", "neck mp", "neck mf"})
+
+        # Velocity contrast on stratified rows: static candidate across bridge mp/mf must flag NO_VELOCITY_CONTRAST
+        entries = []
+        for idx, (note, f0) in enumerate((("A2", 110.0), ("C3", 130.81), ("E3", 164.81))):
+            flat_cand = write_wav_f32(
+                self.dir / f"flat_{note}.wav",
+                synth_pluck(f0=f0, brightness=1.0, click_gain=0.10, seed=2100 + idx),
+                48000,
+            )
+            for layer in ("mp", "mf"):
+                entries.append({
+                    "row": f"bridge {layer}",
+                    "col": note,
+                    "f0": f0,
+                    "register": None,
+                    "reference": str(cdir / f"bridge_{note}_{layer}.wav"),
+                    "candidate": str(flat_cand),
+                })
+        aud_rep, _ = audit.run_audit(entries, self.dir / "pickup_audit", "pickup-vel", law_corpus=manifest)
+        set_codes = {f["code"] for f in aud_rep["set_findings"]}
+        self.assertIn("NO_VELOCITY_CONTRAST", set_codes, aud_rep["set_findings"])
+
+    def test_notes_scope_and_peak_normalized_float_headroom(self):
+        # 1. --notes-scope isolates instrument checks so nylon-* never blocks strat and vice versa
+        f0 = 220.0
+        ref = synth_pluck(f0=f0, click_gain=0.4, seed=3001)
+        # Peak-normalize ref to 0 dBFS (like EGFxSet / FreePats)
+        ref = ref / np.max(np.abs(ref)) * 0.995
+        # Candidate matches timbre cleanly, with slightly higher unclipped float crest factor (>1.0)
+        cand = synth_pluck(f0=f0, click_gain=0.45, punch_gain=0.35, seed=3002)
+        cand = cand / np.max(np.abs(cand)) * 1.45
+        ref_p = write_wav_f32(self.dir / "ref_0db.wav", ref, 48000)
+        cand_p = write_wav_f32(self.dir / "cand_float_over.wav", cand, 48000)
+
+        notes_tsv = self.dir / "scoped_notes.tsv"
+        notes_tsv.write_text(
+            "nylon-fail\t^A3\\s\tband\tlo=40,hi=20000,t0=0.0,t1=0.5\tover\t-50\tr0\tr1\tImpossible nylon check\n"
+            "strat-pass\t^A3\\s\tnasal\t-\tover\t10\tr0\tr1\tStrat check should pass\n",
+            encoding="utf-8",
+        )
+        entries = [{"row": "bridge mf", "col": "A3", "f0": f0, "register": None,
+                    "reference": str(ref_p), "candidate": str(cand_p)}]
+        rep_strat, _ = audit.run_audit(entries, self.dir / "scope_strat", "scope-strat",
+                                       notes=notes_tsv, notes_scope="strat")
+        self.assertEqual([n["id"] for n in rep_strat["owner_notes"]], ["strat-pass"])
+        self.assertEqual(rep_strat["owner_notes"][0]["status"], "PASS")
+        # Unclipped float headroom against a 0-dBFS peak-normalized take must NOT false-flag CLIPPING
+        codes = {f["code"] for f in rep_strat["takes"][0]["findings"]}
+        self.assertNotIn("CLIPPING", codes, rep_strat["takes"][0]["findings"])
+
+        # Hard-clipped candidate at +-1.0 MUST still flag CLIPPING BLOCK
+        clipped_p = write_wav_f32(self.dir / "cand_clipped.wav", np.clip(cand * 2.0, -1.0, 1.0), 48000)
+        res_clip = audit.audit_pair(str(ref_p), str(clipped_p), f0=f0, row="bridge mf", col="A3")
+        self.assertIn("CLIPPING", {f["code"] for f in res_clip["findings"]})
+
+        # Unclipped float >1.0 against a reference WITH headroom (<0.85) MUST still flag CLIPPING BLOCK
+        ref_headroom_p = write_wav_f32(self.dir / "ref_headroom.wav", ref * 0.3, 48000)
+        res_over = audit.audit_pair(str(ref_headroom_p), str(cand_p), f0=f0, row="bridge mf", col="A3")
+        self.assertIn("CLIPPING", {f["code"] for f in res_over["findings"]})
+
+        # Brightness index must be None when f0 >= 550 Hz (40-600 Hz holds only sub-f0 noise, not the fundamental)
+        hi_ref = synth_pluck(f0=880.0, click_gain=0.2, hiss=0.005, seed=3010)
+        hi_cand = synth_pluck(f0=880.0, click_gain=0.2, hiss=0.0, seed=3011)
+        res_hi = self._pair(hi_ref, hi_cand, f0=880.0, row="bridge mf", col="A5")
+        self.assertIsNone(res_hi["brightness_db"]["ref"])
+        self.assertIsNone(res_hi["brightness_db"]["cand"])
+
+    def test_neighbour_law_isolates_fretboard_strings(self):
+        # On a full-fretboard guitar corpus (<string>-<fret>.wav), the same pitch on a plain string
+        # (2-4.wav, bright) and a high-fret wound string (6-22.wav, dark) differ by >20 dB:
+        # apply_neighbour_law must match same-string neighbours when >= 3 exist so wound takes
+        # never drag down a plain string's brightness law.
+        self.assertEqual(audit.parse_string_id("/tmp/Bridge/2-4.wav"), "2")
+        self.assertEqual(audit.parse_string_id("/tmp/Bridge.6-22.wav"), "6")
+        self.assertIsNone(audit.parse_string_id("/tmp/Guitar.mf.Eb4.wav"))
+
+        cdir = self.dir / "fretboard_law"
+        cdir.mkdir()
+        rows = ["row\tcol\tf0\treference"]
+        # 4 bright plain string-2 takes around Eb4 (MIDI 61..65)
+        for fret, (col, f0) in zip((2, 3, 4, 5), (("Db4", 277.18), ("D4", 293.66), ("Eb4", 311.13), ("E4", 329.63))):
+            p = write_wav_f32(cdir / f"2-{fret}.wav", synth_pluck(f0=f0, brightness=2.5, click_gain=0.35, seed=4000 + fret), 48000)
+            rows.append(f"bridge mf\t{col}\t{f0}\t{p}")
+        # 8 dark wound string-6 takes at the exact same MIDI pitches (frets 19..22, twice as many!)
+        for fret, (col, f0) in zip((19, 20, 21, 22), (("B3", 246.94), ("C4", 261.63), ("Db4", 277.18), ("D4", 293.66))):
+            p = write_wav_f32(cdir / f"6-{fret}.wav", synth_pluck(f0=f0, brightness=0.15, click_gain=0.05, seed=4100 + fret), 48000)
+            rows.append(f"bridge mf\t{col}\t{f0}\t{p}")
+        corpus_tsv = cdir / "corpus.tsv"
+        corpus_tsv.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+        # Candidate matches the bright string-2 Eb4 take
+        cand_p = write_wav_f32(cdir / "cand_2-4.wav", synth_pluck(f0=311.13, brightness=2.5, click_gain=0.35, seed=4200), 48000)
+        entries = [{
+            "row": "bridge mf", "col": "Eb4", "f0": 311.13, "register": None,
+            "reference": str(cdir / "2-4.wav"), "candidate": str(cand_p),
+        }]
+        rep, _ = audit.run_audit(entries, self.dir / "fretboard_audit", "fretboard-law", law_corpus=corpus_tsv)
+        t0 = rep["takes"][0]
+        # Must use only the 4 string-2 neighbours (not the 4 dark string-6 takes) -> no TONE_BRIGHTNESS fault
+        self.assertEqual(t0["law_ref"]["n"], 4)
+        self.assertNotIn("TONE_BRIGHTNESS", {f["code"] for f in t0["findings"]}, t0["findings"])
+
 
 if __name__ == "__main__":
     unittest.main()

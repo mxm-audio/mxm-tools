@@ -16,12 +16,17 @@ before an A/B listening page reaches the owner (2026-12-02).
   <takes.tsv> <root> <run>`). Writes `audit.json` (which gates `page/page.py`, including scalar
   progress MAE metrics for `--base` comparison) and `audit.md`, optionally calls
   `../sheets/sheets.py zoom --ref-on/--cand-on` on the top N faults (`--zooms`), and evaluates
-  instrument-specific `owner_notes.tsv` regression checks (`--notes`, kinds `band`, `attack_burst`,
-  `punch`, `buzz`, `nasal`, `brightness`; supports `agg=worst|median` and `min_fail=N`). Supports
-  `--law` (and `--law-corpus <wav_dir|tsv>` with `--law-cache <json>`) to judge timbre, tonal
-  brightness tilt (`TONE_BRIGHTNESS`), and attack against the median (±spread, floored at `2 dB`)
-  of uncut neighbour takes within `±3.5` semitones; escalates register-wide excess `>=+5 dB` on
-  `>=2/3` of takes in sub-`0.72*f0` bands (cabinet boom under high notes) to `BLOCK`.
+  instrument-specific `owner_notes.tsv` regression checks (`--notes`, optional `--notes-scope <prefix>`
+  to isolate one instrument's rows; kinds `band`, `attack_burst`, `punch`, `buzz`, `nasal`,
+  `brightness`; supports `agg=worst|median` and `min_fail=N`). Supports `--law` (and `--law-corpus
+  <wav_dir|tsv>` with `--law-cache <json>`, including headerless multi-pickup `takes.tsv` stratified
+  as `<pickup> <layer>`) to judge timbre, tonal brightness tilt (`TONE_BRIGHTNESS`, gated to
+  `f0 < 550 Hz`), and attack against the median (±spread, floored at `2 dB`) of uncut neighbour
+  takes within `±3.5` semitones (matching the same string on `<string>-<fret>.wav` fretboard
+  corpora when `>=3` same-string neighbours exist, so high-fret wound takes never distort low-fret
+  plain takes); groups velocity contrast within each `<pickup>` prefix; escalates
+  register-wide excess `>=+5 dB` on `>=2/3` of takes in sub-`0.72*f0` bands (cabinet boom under high
+  notes) to `BLOCK`.
 - `ab_strip.py`: builds 3 short (~12 s) blinded 48 kHz WAV strips (`strip_register_ab.wav`,
   `strip_velocity.wav`, `strip_attack_zoom.wav`) plus `critic_prompt.txt` and a hidden
   `blind_key.json` for an independent audio-capable multimodal critic pass.
@@ -32,13 +37,17 @@ before an A/B listening page reaches the owner (2026-12-02).
   law curves, and medoid A/B selector for inconsistent human-recorded datasets. Checks same-pitch
   peers across strings before quarantining an outlier so reproducible instrument body/wolf modes
   (e.g. a top mode draining the same pitch on every string) are kept for Stage-1 identification.
-  Scans any WAV folder or TSV manifest and writes `corpus_vet.md` (`LOOK:`), `corpus_vet.json`,
+  Scans any WAV folder or TSV manifest (stratifying multi-pickup headerless `takes.tsv` by
+  `<pickup> <layer>`) and writes `corpus_vet.md` (`LOOK:`), `corpus_vet.json`,
   `vetted_manifest.tsv` (CLEAN takes + Huber weights, directly consumable by `audit.py --law-corpus`),
   and `medoid_takes.tsv` (cleanest law-representative A/B listening picks).
 - `test_audit.py`: synthetic ground-truth unit tests (never recordings) proving every detector,
   mixed sample rates, hiss/rumble masking, cut-take handling, pluck-notch immunity, stiffness
-  tracking, pre-release press-thump detection (and its anchor on the release, not a fret graze), neighbour-law mode, `min_fail`, `vet_corpus.py`,
-  `ab_strip.py`, and `play_smoke.py`.
+  tracking, pre-release press-thump detection (and its anchor on the release, not a fret graze),
+  neighbour-law mode, multi-pickup stratification & velocity contrast, `--notes-scope`,
+  peak-normalized float headroom vs. clipping, `f0 >= 550 Hz` brightness guard, fretboard
+  per-string neighbour isolation, `min_fail`,
+  `vet_corpus.py`, `ab_strip.py`, and `play_smoke.py`.
 
 ## Local Contracts
 
@@ -56,7 +65,10 @@ before an A/B listening page reaches the owner (2026-12-02).
   off-harmonic buzz; `pre_release_thump_db` anchors on the first `2-20 kHz` step (`>=8 dB` in 2 ms)
   that reaches within `20 dB` of the window's `2-20 kHz` peak, to catch finger-press lead-in even when it
   pulls the broadband anchor earlier, and never to take a fret graze during the press (far under the
-  release) or a click-free attack's later pitch-period bursts for the release.
+  release) or a click-free attack's later pitch-period bursts for the release; `CLIPPING` flags
+  rail-clipped/flat-topped candidates or over-0-dBFS renders against takes with headroom (`<0.85`),
+  without false-blocking unclipped float renders level-matched to 0-dBFS peak-normalized corpora;
+  `brightness_db` is omitted for `f0 >= 550 Hz` so high notes are never divided by sub-f0 noise.
 - **No recordings or local paths committed**: `test_audit.py` uses purely synthetic ground truth.
 - **The Iron Rule**: whenever the owner reports an audible fault that `audit.py` did not flag as
   `WARN` or `BLOCK` on that run, add or calibrate the detector here (with a synthetic test in

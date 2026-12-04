@@ -53,6 +53,13 @@ _LAW_CURVE_METRICS = (
 )
 
 
+def _row_sort_key(row: str) -> tuple[str, int, str]:
+    gv = audit.split_row_group_and_velocity(row)
+    if gv is not None:
+        return (gv[0], gv[1][0], gv[1][1])
+    return ("", 999, row)
+
+
 def midi_to_note(midi: float) -> str:
     m = int(round(midi))
     return f"{_NOTE_NAMES[m % 12]}{m // 12 - 1}"
@@ -102,7 +109,7 @@ def discover_corpus_items(corpus_path: Path) -> list[dict]:
                         "reference": str(p),
                     })
             else:
-                # Headerless takes.tsv: name  note  strength  path  ...
+                # Headerless takes.tsv: name  note  strength  path  [vel  cents  string  fret  pickup  round]
                 for line in corpus_path.read_text(encoding="utf-8").splitlines():
                     if not line.strip() or line.lstrip().startswith("#"):
                         continue
@@ -113,10 +120,18 @@ def discover_corpus_items(corpus_path: Path) -> list[dict]:
                     midi = audit.note_to_midi(note)
                     if midi is None:
                         continue
+                    pickup = parts[8].strip().lower() if len(parts) > 8 and parts[8].strip() else ""
+                    row = f"{pickup} {strength.strip().lower()}" if pickup else strength.strip().lower()
+                    cents = 0.0
+                    if len(parts) > 5 and parts[5].strip():
+                        try:
+                            cents = float(parts[5].strip())
+                        except ValueError:
+                            cents = 0.0
                     p = (corpus_path.parent / path_s).resolve() if not Path(path_s).is_absolute() else Path(path_s).resolve()
-                    f0 = 440.0 * (2.0 ** ((midi - 69.0) / 12.0))
+                    f0 = 440.0 * (2.0 ** ((midi - 69.0 + cents / 100.0) / 12.0))
                     items.append({
-                        "row": strength.strip().lower(),
+                        "row": row,
                         "col": note.strip(),
                         "midi": round(midi, 2),
                         "f0": round(f0, 3),
@@ -202,8 +217,8 @@ def analyse_corpus_take(item: dict) -> dict:
                 if rumble_rel_db > -26.0:
                     rec["reasons"].append(f"sub-f0 room rumble ({rumble_rel_db:.0f} dB re peak)")
 
-    # Brightness index (1.6-12 kHz re 40-600 Hz, 20-250 ms)
-    bp_br = audit.band_powers_in_window(xr, ar, fs, 0.02, min(0.25, dur_s - 0.01))
+    # Brightness index (1.6-12 kHz re 40-600 Hz, 20-250 ms); undefined once f0 >= 550 Hz (no fundamental in 40-600 Hz)
+    bp_br = None if f0 >= 550.0 else audit.band_powers_in_window(xr, ar, fs, 0.02, min(0.25, dur_s - 0.01))
     br_val = None
     if bp_br is not None:
         lo_p = sum(bp_br[k] for k in ("sub_body", "warmth") if math.isfinite(bp_br[k]))
@@ -335,7 +350,7 @@ def fit_smooth_law_curves(records: list[dict], semitones: float = 3.5) -> dict[s
             by_row.setdefault(r["row"], []).append(r)
 
     bw = max(2.0, semitones)
-    for row, pool in sorted(by_row.items(), key=lambda kv: (audit.parse_velocity_rank(kv[0]) or (999, kv[0]))):
+    for row, pool in sorted(by_row.items(), key=lambda kv: _row_sort_key(kv[0])):
         midis = sorted({int(round(r["midi"])) for r in pool})
         if not midis:
             continue
@@ -381,7 +396,7 @@ def select_medoid_takes(records: list[dict], step_semitones: int = 3) -> list[di
     clean = [r for r in records if r["status"] == "CLEAN"]
     if not clean:
         return []
-    rows = sorted({r["row"] for r in clean}, key=lambda x: (audit.parse_velocity_rank(x) or (999, x)))
+    rows = sorted({r["row"] for r in clean}, key=_row_sort_key)
     all_midis = sorted({int(round(r["midi"])) for r in clean})
     m_min, m_max = min(all_midis), max(all_midis)
     step = max(1, int(step_semitones))
@@ -450,7 +465,7 @@ def render_markdown(title: str, records: list[dict], curves: dict, medoids: list
         "| Dynamic | Clean / Total | Cut | Outlier | Loudness (dBA) | Punch (dB) | 5-12k Burst (dB) | Brightness (dB) | Nasal (dB) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    rows = sorted({r["row"] for r in records}, key=lambda x: (audit.parse_velocity_rank(x) or (999, x)))
+    rows = sorted({r["row"] for r in records}, key=_row_sort_key)
     for row in rows:
         all_r = [r for r in records if r["row"] == row]
         cln_r = [r for r in all_r if r["status"] == "CLEAN"]

@@ -317,6 +317,23 @@ def parse_velocity_rank(label: str) -> tuple[int, str] | None:
     return None
 
 
+def split_row_group_and_velocity(label: str) -> tuple[str, tuple[int, str]] | None:
+    """Split a row label into (group_prefix, velocity_rank) for velocity contrast & ordering.
+
+    Supports plain dynamics ('pp', 'mf', 'ff') -> ('', rank) and stratified multi-pickup/articulation
+    labels ('bridge mp', 'bridge-middle mf', 'neck ff') -> ('bridge', rank).
+    """
+    rank = parse_velocity_rank(label)
+    if rank is not None:
+        return "", rank
+    toks = label.strip().split()
+    if len(toks) >= 2:
+        tail_rank = parse_velocity_rank(toks[-1])
+        if tail_rank is not None:
+            return " ".join(toks[:-1]).lower(), tail_rank
+    return None
+
+
 def register_of(f0: float | None, explicit: str | None = None) -> str:
     if explicit:
         return explicit.strip()
@@ -882,9 +899,18 @@ def audit_pair(
     if len(xc_raw) < 64 or float(np.max(np.abs(xc_raw))) < 1e-7:
         add("SILENCE", "BLOCK", "Candidate is silent")
         return _empty_result(row, col, f0, register, findings)
-    if float(np.max(np.abs(xc_raw))) >= 0.999:
+    cand_peak = float(np.max(np.abs(xc_raw)))
+    if cand_peak >= 0.999:
+        ref_peak = float(np.max(np.abs(xr_raw))) if len(xr_raw) else 0.0
         n_clip = int(np.sum(np.abs(xc_raw) >= 0.999))
-        if n_clip >= 4:
+        # A float simulation render level-matched to a peak-normalized (0 dBFS) take can legitimately
+        # peak above 1.0 when its attack crest factor exceeds the take's; flag CLIPPING when rail-clipped
+        # near +-1.0, flat-topped at its peak, or exceeding 0 dBFS against a reference with headroom.
+        rail_at_one = cand_peak <= 1.005 and n_clip >= 4
+        at_peak = xc_raw[np.abs(xc_raw) >= cand_peak * 0.999]
+        flat_at_peak = len(at_peak) >= 4 and int(np.sum(np.abs(np.diff(at_peak)) < 1e-6)) >= 2
+        unnormalized_overshoot = cand_peak > 1.005 and ref_peak < 0.85 and n_clip >= 4
+        if rail_at_one or flat_at_peak or unnormalized_overshoot:
             add("CLIPPING", "BLOCK", f"Candidate clips ({n_clip} samples >= -0.01 dBFS)", n_clip=n_clip)
 
     xr = strip_sub_audio(xr_raw, fsr)
@@ -1375,8 +1401,11 @@ def audit_pair(
                     f_hi=fhi,
                 )
 
-    # --- Per-take brightness index (for cross-velocity contrast) ---
+    # --- Per-take brightness index (for cross-velocity contrast & tonal tilt) ---
+    # Undefined when f0 >= 550 Hz: 40-600 Hz then holds only sub-f0 noise/thump rather than the fundamental.
     def bright_index(x: np.ndarray, a: int, fs: int) -> float | None:
+        if f0_use is not None and f0_use >= 550.0:
+            return None
         bp = band_powers_in_window(x, a, fs, 0.02, 0.25)
         if bp is None:
             return None
@@ -1450,7 +1479,7 @@ _NOTE_SEMI = {
     "A#": 10, "BB": 10, "B": 11,
 }
 _DYN_TOKENS = {"ppp", "pp", "p", "mp", "mf", "f", "ff", "fff", "soft", "med", "medium", "loud", "hard"}
-_LAW_CACHE_VERSION = 1
+_LAW_CACHE_VERSION = 2
 
 
 def note_to_midi(name: str) -> float | None:
@@ -1487,6 +1516,16 @@ def parse_corpus_wav_meta(path: Path) -> tuple[str, float] | None:
     if dyn is None or midi is None:
         return None
     return dyn, midi
+
+
+def parse_string_id(ref_path: str | Path | None) -> str | None:
+    """Extract string number from a fretboard-indexed filename (e.g. '2-4.wav' or 'Bridge.2-4.wav' -> '2')."""
+    if not ref_path:
+        return None
+    stem = Path(ref_path).stem
+    tail = stem.rsplit(".", 1)[-1]
+    m = re.match(r"^([1-9])-(\d{1,2})$", tail)
+    return m.group(1) if m else None
 
 
 def extract_ref_law_record(ref_path: str, f0: float | None, row: str, midi: float) -> dict | None:
@@ -1548,7 +1587,7 @@ def extract_ref_law_record(ref_path: str, f0: float | None, row: str, midi: floa
         if low_p > 0 and mid_p > 0:
             nasal_val = round(float(10.0 * math.log10(mid_p / low_p)), 2)
 
-    bp_br = band_powers_in_window(xr, ar, fsr, 0.02, 0.25)
+    bp_br = None if (f0 is not None and f0 >= 550.0) else band_powers_in_window(xr, ar, fsr, 0.02, 0.25)
     br_val = None
     if bp_br is not None:
         lo_p = sum(bp_br[k] for k in ("sub_body", "warmth") if math.isfinite(bp_br[k]))
@@ -1583,20 +1622,46 @@ def load_law_corpus(corpus_path: Path, cache_path: Path | None = None) -> list[d
             items.append((str(p), f0, row, midi))
     elif corpus_path.is_file():
         with open(corpus_path, encoding="utf-8", newline="") as f:
-            for r in csv.DictReader(f, delimiter="\t"):
-                ref = (r.get("reference") or "").strip()
-                row = (r.get("row") or "").strip()
-                col = (r.get("col") or "").strip()
-                if not ref or not row:
+            reader = csv.DictReader(f, delimiter="\t")
+            has_header = bool(reader.fieldnames and "reference" in reader.fieldnames and "row" in reader.fieldnames)
+            if has_header:
+                for r in reader:
+                    ref = (r.get("reference") or "").strip()
+                    row = (r.get("row") or "").strip()
+                    col = (r.get("col") or "").strip()
+                    if not ref or not row:
+                        continue
+                    p = (corpus_path.parent / ref).resolve() if not Path(ref).is_absolute() else Path(ref).resolve()
+                    f0_s = (r.get("f0") or "").strip()
+                    f0 = float(f0_s) if f0_s else None
+                    midi = (69.0 + 12.0 * math.log2(f0 / 440.0)) if (f0 and f0 > 0) else note_to_midi(col)
+                    if midi is None:
+                        continue
+                    if f0 is None:
+                        f0 = 440.0 * (2.0 ** ((midi - 69.0) / 12.0))
+                    items.append((str(p), f0, row, midi))
+        if not has_header:
+            # Headerless takes.tsv: name  note  strength  path  [vel  cents  string  fret  pickup  round]
+            for line in corpus_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip() or line.lstrip().startswith("#"):
                     continue
-                p = (corpus_path.parent / ref).resolve() if not Path(ref).is_absolute() else Path(ref).resolve()
-                f0_s = (r.get("f0") or "").strip()
-                f0 = float(f0_s) if f0_s else None
-                midi = (69.0 + 12.0 * math.log2(f0 / 440.0)) if (f0 and f0 > 0) else note_to_midi(col)
+                parts = line.split("\t")
+                if len(parts) < 4:
+                    continue
+                _, note, strength, path_s = parts[:4]
+                midi = note_to_midi(note)
                 if midi is None:
                     continue
-                if f0 is None:
-                    f0 = 440.0 * (2.0 ** ((midi - 69.0) / 12.0))
+                pickup = parts[8].strip().lower() if len(parts) > 8 and parts[8].strip() else ""
+                row = f"{pickup} {strength.strip().lower()}" if pickup else strength.strip().lower()
+                cents = 0.0
+                if len(parts) > 5 and parts[5].strip():
+                    try:
+                        cents = float(parts[5].strip())
+                    except ValueError:
+                        cents = 0.0
+                f0 = 440.0 * (2.0 ** ((midi - 69.0 + cents / 100.0) / 12.0))
+                p = (corpus_path.parent / path_s).resolve() if not Path(path_s).is_absolute() else Path(path_s).resolve()
                 items.append((str(p), f0, row, midi))
 
     sig = {
@@ -1687,7 +1752,21 @@ def apply_neighbour_law(
         if midi is None or not row:
             continue
         used_st = semitones
-        near = [r for r in pool if r["row"] == row and abs(r["midi"] - midi) <= used_st]
+        ref_str = parse_string_id(t.get("reference"))
+        near: list[dict] = []
+        if ref_str is not None:
+            same_str = [r for r in pool if r["row"] == row and parse_string_id(r.get("ref")) == ref_str]
+            cand_near = [r for r in same_str if abs(r["midi"] - midi) <= used_st]
+            if len(cand_near) < 3 and len(same_str) >= 3:
+                widen_st = max(semitones, 5.5)
+                cand_w = [r for r in same_str if abs(r["midi"] - midi) <= widen_st]
+                if len(cand_w) >= 3:
+                    cand_near = cand_w
+                    used_st = widen_st
+            if len(cand_near) >= 3:
+                near = cand_near
+        if not near:
+            near = [r for r in pool if r["row"] == row and abs(r["midi"] - midi) <= used_st]
         if len(near) < 3 and not corpus_records:
             # Sparse canary fallback: widen search window to find at least 3 neighbours
             used_st = max(semitones, 7.0)
@@ -1901,15 +1980,19 @@ def apply_neighbour_law(
 
 def analyse_velocity_contrast(takes: list[dict]) -> list[dict]:
     """Set-level cross-velocity timbre contrast (pp -> mf -> ff) and mid-layer leakage."""
-    by_note: dict[str, list[dict]] = {}
+    by_note: dict[tuple[str, str], list[tuple[tuple[int, str], dict]]] = {}
     for t in takes:
-        if t["row"] and t["col"] and parse_velocity_rank(t["row"]) is not None:
-            by_note.setdefault(t["col"], []).append(t)
+        if t["row"] and t["col"]:
+            gv = split_row_group_and_velocity(t["row"])
+            if gv is not None:
+                group, vrank = gv
+                by_note.setdefault((group, t["col"]), []).append((vrank, t))
     deltas_ref, deltas_cand = [], []
     burst_ref, burst_cand = [], []
     leak_mf_excess = []
-    for col, items in by_note.items():
-        items = sorted(items, key=lambda x: parse_velocity_rank(x["row"]))
+    for (group, col), ranked in by_note.items():
+        ranked.sort(key=lambda x: x[0])
+        items = [x[1] for x in ranked]
         if len(items) < 2:
             continue
         soft, loud = items[0], items[-1]
@@ -2120,7 +2203,7 @@ def analyse_registers(takes: list[dict]) -> tuple[dict, list[dict]]:
     return reg_stats, findings[:12]
 
 
-def evaluate_owner_notes(notes_path: Path, takes: list[dict]) -> list[dict]:
+def evaluate_owner_notes(notes_path: Path, takes: list[dict], scope: str | None = None) -> list[dict]:
     """Evaluate permanent owner-note regression checks (generalized from drum_notes.tsv).
 
     TSV columns: id  take_match  kind  params  expect  limit  failed_run  passed_run  owner_words
@@ -2133,7 +2216,10 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict]) -> list[dict]:
       brightness   -                       (cand - ref/law 1.6-12k re 40-600 Hz over 20-250 ms)
     Optional param: agg=worst|median (default worst), min_fail=N (default 1; fail when >=N matched takes exceed limit).
     expect: over (val <= +limit), under (val >= -limit), both (|val| <= limit)
+    Optional `scope`: when set (e.g. 'strat' or 'nylon'), only evaluate rows whose id starts with
+    `<scope>-` or `all-` (or has no '-'), so checks from other instruments never cross-fire.
     """
+    scope_prefix = f"{scope.strip().lower()}-" if scope and scope.strip() else None
     results = []
     for raw in notes_path.read_text(encoding="utf-8").splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
@@ -2142,6 +2228,10 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict]) -> list[dict]:
         if len(cols) < 6:
             continue
         nid, match_pat, kind, params_s, expect, limit_s = cols[:6]
+        if scope_prefix is not None:
+            nid_l = nid.strip().lower()
+            if "-" in nid_l and not (nid_l.startswith(scope_prefix) or nid_l.startswith("all-")):
+                continue
         owner_words = cols[8] if len(cols) > 8 else ""
         limit = float(limit_s)
         params = dict(kv.split("=", 1) for kv in params_s.split(",") if "=" in kv)
@@ -2288,8 +2378,10 @@ def load_takes_manifest(takes_tsv: Path, root: Path, run: str) -> list[dict]:
         render = root / run / "renders" / f"{name}.wav"
         if not render.exists():
             continue
+        pickup = parts[8].strip().lower() if len(parts) > 8 and parts[8].strip() else ""
+        row = f"{pickup} {strength.strip()}" if pickup else strength.strip()
         out.append({
-            "row": strength,
+            "row": row,
             "col": note,
             "reference": str(Path(path).resolve()) if Path(path).exists() else path,
             "candidate": str(render.resolve()),
@@ -2551,6 +2643,7 @@ def run_audit(
     law_semitones: float = 3.5,
     law_corpus: Path | None = None,
     law_cache: Path | None = None,
+    notes_scope: str | None = None,
 ) -> tuple[dict, list[Path]]:
     out_dir.mkdir(parents=True, exist_ok=True)
     takes = [
@@ -2567,7 +2660,7 @@ def run_audit(
 
     vel_findings = analyse_velocity_contrast(takes)
     reg_stats, reg_findings = analyse_registers(takes)
-    owner_notes = evaluate_owner_notes(notes, takes) if notes and notes.exists() else []
+    owner_notes = evaluate_owner_notes(notes, takes, scope=notes_scope) if notes and notes.exists() else []
     owner_note_blocks = []
     for n in owner_notes:
         if n["status"] == "FAIL":
@@ -2630,6 +2723,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--takes", action="store_true", help="Compatibility mode: <takes.tsv> <root> <run>")
     ap.add_argument("--base", type=Path, help="Previous run directory or audit.json")
     ap.add_argument("--notes", type=Path, help="Permanent owner_notes.tsv regression checks")
+    ap.add_argument("--notes-scope", default=None, help="Only evaluate owner_notes.tsv rows with this prefix (e.g. 'nylon', 'strat')")
     ap.add_argument("--law", action="store_true", help="Judge timbre/attack against median (+/- spread) of uncut neighbour takes")
     ap.add_argument("--law-semitones", type=float, default=3.5, help="Half-width in semitones for --law (default 3.5)")
     ap.add_argument("--law-corpus", type=Path, help="External reference WAV dir or TSV for --law (implies --law)")
@@ -2673,6 +2767,7 @@ def main(argv: list[str] | None = None) -> int:
         law_semitones=args.law_semitones,
         law_corpus=args.law_corpus,
         law_cache=args.law_cache,
+        notes_scope=args.notes_scope,
     )
     sm = report.get("summary") or {}
     sm_str = ""
