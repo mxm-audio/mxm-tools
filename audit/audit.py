@@ -760,6 +760,14 @@ def band_envelope_metrics(
     else:
         swell = 0.0
 
+    # Mid-window secondary decay: 140-200 ms vs 320-420 ms (catches two-stage palm-muted decay)
+    mid_drop, m0_lvl, m1_lvl = float("nan"), float("nan"), float("nan")
+    if dur >= 0.42:
+        m0_lvl = at(0.140, 0.200)
+        m1_lvl = at(0.320, 0.420)
+        if math.isfinite(m0_lvl) and math.isfinite(m1_lvl):
+            mid_drop = float(m0_lvl - m1_lvl)
+
     # Ring decay: 0.25-0.35 s vs 1.0-1.3 s (when file is long enough)
     ring_drop, r0_lvl, r1_lvl = float("nan"), float("nan"), float("nan")
     if dur >= 1.25:
@@ -771,6 +779,9 @@ def band_envelope_metrics(
         "e_start_db": e_start,
         "early_drop_db": early_drop,
         "swell_db": swell,
+        "mid_drop_db": mid_drop,
+        "m0_db": m0_lvl,
+        "m1_db": m1_lvl,
         "ring_drop_db": ring_drop,
         "r0_db": r0_lvl,
         "r1_db": r1_lvl,
@@ -1400,6 +1411,65 @@ def audit_pair(
                     f_lo=flo,
                     f_hi=fhi,
                 )
+        # Secondary muted decay (140-200 ms -> 320-420 ms): catches two-stage palm-mute decay missed by single-slope models
+        if (
+            bkey == "low"
+            and math.isfinite(er.get("mid_drop_db", float("nan")))
+            and math.isfinite(ec.get("mid_drop_db", float("nan")))
+            and er.get("m0_db", -120.0) > aud_floor_db + 12.0
+            and er["mid_drop_db"] >= 14.0
+            and (dur_r < 1.25 or (math.isfinite(er["early_drop_db"]) and er["mid_drop_db"] - er["early_drop_db"] >= 8.0))
+        ):
+            md_diff = ec["mid_drop_db"] - er["mid_drop_db"]
+            if abs(md_diff) >= 8.0:
+                sev = "BLOCK" if abs(md_diff) >= 14.0 else "WARN"
+                word = "misses secondary mute decay" if md_diff < 0 else "secondary mute drops too fast"
+                add(
+                    "SECONDARY_DECAY",
+                    sev,
+                    f"{blabel} {word} (140-400 ms): model drops {ec['mid_drop_db']:.1f} dB vs take {er['mid_drop_db']:.1f} dB",
+                    band=bkey,
+                    diff_db=round(-md_diff, 1),
+                    t0=0.05,
+                    t1=0.50,
+                    f_lo=flo,
+                    f_hi=fhi,
+                )
+
+    # --- Per-take bass-hollow balance (40-220 Hz re 220-1600 Hz over 30-600 ms, low/mid notes < 320 Hz) ---
+    def bass_hollow_index(x: np.ndarray, a: int, fs: int) -> float | None:
+        if f0_use is not None and f0_use >= 320.0:
+            return None
+        bp = band_powers_in_window(x, a, fs, 0.03, min(0.60, (len(x) - a) / fs - 0.01))
+        if bp is None:
+            return None
+        sub = bp["sub_body"]
+        mid = sum(bp[k] for k in ("warmth", "nasal_mid") if math.isfinite(bp[k]))
+        if not math.isfinite(sub) or sub <= 0 or mid <= 0:
+            return None
+        return float(10.0 * math.log10(sub / mid))
+
+    bh_r = bass_hollow_index(xr, ar, fsr)
+    bh_c = bass_hollow_index(xc_m, ac, fsc)
+    bass_hollow_info: dict[str, float | None] = {
+        "ref_db": round(bh_r, 1) if bh_r is not None else None,
+        "cand_db": round(bh_c, 1) if bh_c is not None else None,
+        "diff_db": round(bh_c - bh_r, 1) if (bh_r is not None and bh_c is not None) else None,
+    }
+    if bh_r is not None and bh_c is not None:
+        bh_diff = bh_c - bh_r
+        if bh_diff >= 6.0:
+            sev = "BLOCK" if bh_diff >= 10.0 else "WARN"
+            add(
+                "BASS_HOLLOW",
+                sev,
+                f"Bass-hollow balance (40-220 Hz re 220-1600 Hz, 30-600 ms): {bh_diff:+.1f} dB over take (model {bh_c:+.1f} vs take {bh_r:+.1f} dB)",
+                diff_db=round(bh_diff, 1),
+                t0=0.03,
+                t1=0.60,
+                f_lo=40.0,
+                f_hi=1600.0,
+            )
 
     # --- Per-take brightness index (for cross-velocity contrast & tonal tilt) ---
     # Undefined when f0 >= 550 Hz: 40-600 Hz then holds only sub-f0 noise/thump rather than the fundamental.
@@ -1444,6 +1514,7 @@ def audit_pair(
         "buzz": buzz_info,
         "brightness_db": {"ref": round(br_r, 2) if br_r is not None else None,
                           "cand": round(br_c, 2) if br_c is not None else None},
+        "bass_hollow_db": bass_hollow_info,
         "verdict": verdict,
         "findings": findings,
     }
@@ -2186,6 +2257,25 @@ def analyse_registers(takes: list[dict]) -> tuple[dict, list[dict]]:
                         "diff_db": round(b_med, 1),
                     })
 
+        bh_diffs = [
+            t.get("bass_hollow_db", {}).get("diff_db")
+            for t in items
+            if t.get("bass_hollow_db", {}).get("diff_db") is not None
+        ]
+        if len(bh_diffs) >= 2:
+            bh_med = float(np.median(bh_diffs))
+            if bh_med >= 5.0:
+                same_sign = sum(1 for v in bh_diffs if v >= 4.0)
+                if same_sign >= max(2, int(math.ceil(len(bh_diffs) * 0.6))):
+                    sev = "BLOCK" if bh_med >= 8.0 else "WARN"
+                    findings.append({
+                        "code": "BASS_HOLLOW",
+                        "severity": sev,
+                        "register": reg,
+                        "msg": f"[{reg}] Bass-hollow balance systematically excess ({bh_med:+.1f} dB median, {same_sign}/{len(bh_diffs)} takes; 40-220 Hz re 220-1600 Hz)",
+                        "diff_db": round(bh_med, 1),
+                    })
+
         reg_stats[reg] = {
             "count": len(items),
             "blocks": sum(1 for t in items if t["verdict"] == "BLOCK"),
@@ -2294,6 +2384,26 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict], scope: str | None 
                     br = law.get("brightness_db") if law.get("brightness_db") is not None else t.get("brightness_db", {}).get("ref")
                     if br is not None:
                         v = bc - br
+            elif kind == "bass_hollow":
+                v = t.get("bass_hollow_db", {}).get("diff_db")
+            elif kind == "decay_window":
+                lo, hi = float(params.get("lo", 60.0)), float(params.get("hi", 600.0))
+                t0, t1 = float(params["t0"]), float(params["t1"])
+                t2, t3 = float(params["t2"]), float(params["t3"])
+                xr, fsr = read_wav(t["reference"])
+                xc, fsc = read_wav(t["candidate"])
+                xr, xc = strip_sub_audio(xr, fsr), strip_sub_audio(xc, fsc)
+                ar, _ = find_anchor(xr, fsr)
+                ac, _ = find_anchor(xc, fsc)
+                def _win_drop(x, a, fs):
+                    s1 = bandpass_fft(x[a + int(t0 * fs):a + int(t1 * fs)], fs, lo, hi)
+                    s2 = bandpass_fft(x[a + int(t2 * fs):a + int(t3 * fs)], fs, lo, hi)
+                    if len(s1) < 16 or len(s2) < 16:
+                        return None
+                    return float(db_pow(np.mean(s1 ** 2)) - db_pow(np.mean(s2 ** 2)))
+                dr, dc = _win_drop(xr, ar, fsr), _win_drop(xc, ac, fsc)
+                if dr is not None and dc is not None:
+                    v = dc - dr
             if v is not None and math.isfinite(v):
                 vals.append((t["label"], v))
 

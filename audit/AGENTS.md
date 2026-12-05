@@ -18,7 +18,9 @@ before an A/B listening page reaches the owner (2026-12-02).
   `../sheets/sheets.py zoom --ref-on/--cand-on` on the top N faults (`--zooms`), and evaluates
   instrument-specific `owner_notes.tsv` regression checks (`--notes`, optional `--notes-scope <prefix>`
   to isolate one instrument's rows; kinds `band`, `attack_burst`, `punch`, `buzz`, `nasal`,
-  `brightness`; supports `agg=worst|median` and `min_fail=N`). Supports `--law` (and `--law-corpus
+  `brightness`, `bass_hollow`, `decay_window`; supports `agg=worst|median` and `min_fail=N`).
+  Universal detectors also include `SECONDARY_DECAY` (two-stage muted decay 140–400 ms) and
+  `BASS_HOLLOW` (40–220 Hz excess over 220–1600 Hz on `f0 < 320 Hz`). Supports `--law` (and `--law-corpus
   <wav_dir|tsv>` with `--law-cache <json>`, including headerless multi-pickup `takes.tsv` stratified
   as `<pickup> <layer>`) to judge timbre, tonal brightness tilt (`TONE_BRIGHTNESS`, gated to
   `f0 < 550 Hz`), and attack against the median (±spread, floored at `2 dB`) of uncut neighbour

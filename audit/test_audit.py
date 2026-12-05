@@ -714,6 +714,38 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(t0["law_ref"]["n"], 4)
         self.assertNotIn("TONE_BRIGHTNESS", {f["code"] for f in t0["findings"]}, t0["findings"])
 
+    def test_secondary_muted_decay_and_bass_hollow_detectors(self):
+        fs = 48000
+        # 1. Two-stage muted decay: ref holds gently 0-180 ms then drops sharply 180-360 ms;
+        #    candidate uses a single smooth exponential (misses secondary mute drop -> SECONDARY_DECAY BLOCK).
+        n = int(0.60 * fs)
+        t = np.arange(n) / fs
+        sig = np.sin(2 * np.pi * 110.0 * t) + 0.5 * np.sin(2 * np.pi * 220.0 * t)
+        env_ref = np.where(t < 0.19, np.exp(-t / 0.25), np.exp(-0.19 / 0.25) * np.exp(-(t - 0.19) / 0.035))
+        env_smooth = np.exp(-t / 0.22)
+        pre = np.zeros(int(0.02 * fs))
+        ref_m = np.concatenate([pre, 0.5 * sig * env_ref])
+        cand_bad = np.concatenate([pre, 0.5 * sig * env_smooth])
+        cand_ok = np.concatenate([pre, 0.5 * sig * env_ref])
+
+        res_bad = self._pair(ref_m, cand_bad, f0=110.0, row="bridge mf", col="A2")
+        sec = [f for f in res_bad["findings"] if f["code"] == "SECONDARY_DECAY"]
+        self.assertTrue(sec and sec[0]["severity"] == "BLOCK", res_bad["findings"])
+        res_ok = self._pair(ref_m, cand_ok, f0=110.0, row="bridge mf", col="A2")
+        self.assertNotIn("SECONDARY_DECAY", {f["code"] for f in res_ok["findings"]}, res_ok["findings"])
+
+        # 2. Bass-hollow balance: low/mid note with +12 dB excess 40-220 Hz relative to 220-1600 Hz -> BASS_HOLLOW BLOCK.
+        n2 = int(1.0 * fs)
+        t2 = np.arange(n2) / fs
+        env2 = np.exp(-t2 / 0.8)
+        ref_bh = np.concatenate([pre, 0.3 * env2 * (np.sin(2 * np.pi * 130.8 * t2) + 1.2 * np.sin(2 * np.pi * 261.6 * t2) + 0.9 * np.sin(2 * np.pi * 523.2 * t2))])
+        cand_bh = np.concatenate([pre, 0.3 * env2 * (4.0 * np.sin(2 * np.pi * 130.8 * t2) + 1.2 * np.sin(2 * np.pi * 261.6 * t2) + 0.9 * np.sin(2 * np.pi * 523.2 * t2))])
+        res_bh = self._pair(ref_bh, cand_bh, f0=130.8, row="neck mf", col="C3")
+        bh = [f for f in res_bh["findings"] if f["code"] == "BASS_HOLLOW"]
+        self.assertTrue(bh and bh[0]["severity"] == "BLOCK", res_bh["findings"])
+        res_bh_ok = self._pair(ref_bh, ref_bh, f0=130.8, row="neck mf", col="C3")
+        self.assertNotIn("BASS_HOLLOW", {f["code"] for f in res_bh_ok["findings"]}, res_bh_ok["findings"])
+
 
 if __name__ == "__main__":
     unittest.main()
