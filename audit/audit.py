@@ -251,13 +251,31 @@ def short_rms(x: np.ndarray, win: int, hop: int) -> np.ndarray:
     return np.sqrt(np.maximum((cs[idx + win] - cs[idx]) / win, 0.0))
 
 
+def _analytic_env(seg: np.ndarray) -> np.ndarray:
+    """Hilbert analytic envelope |x + j*H{x}| via FFT (zero-crossing immune for low f0)."""
+    n = len(seg)
+    if n < 16:
+        return np.abs(seg)
+    nfft = 1 << int(math.ceil(math.log2(n)))
+    spec = np.fft.fft(seg, nfft)
+    h = np.zeros(nfft, dtype=np.float64)
+    h[0] = 1.0
+    if nfft % 2 == 0:
+        h[nfft // 2] = 1.0
+        h[1:nfft // 2] = 2.0
+    else:
+        h[1:(nfft + 1) // 2] = 2.0
+    return np.abs(np.fft.ifft(spec * h))[:n]
+
+
 def find_anchor(x: np.ndarray, fs: int) -> tuple[int, int]:
     """Find (transient_anchor_sample, first_1pct_sample).
 
     The 1%-of-peak onset is easily tripped 10-25 ms early by a pre-release nail press or fret tick.
-    The transient anchor finds the main attack rise: peak of the 2 ms RMS envelope within 0.35 s
-    after the signal first reaches 5% of peak (or 1% if never reaching 5% early), then walks
-    backward to the last crossing below 10% (-20 dB) of that attack peak.
+    The transient anchor finds the main attack rise: peak of the 2 ms RMS of the Hilbert analytic
+    envelope (so low-f0 bass zero-crossings never dip below threshold and trap the walk-back late)
+    within 0.25 s after the signal first reaches 15% of peak, then walks backward to the last
+    crossing below 10% (-20 dB) of that attack peak.
     """
     a = np.abs(x)
     peak = float(a.max()) if len(a) else 0.0
@@ -270,8 +288,16 @@ def find_anchor(x: np.ndarray, fs: int) -> tuple[int, int]:
     # Search around the main rise (up to 0.25 s after first 15% crossing)
     s0 = max(0, first_15pct - int(0.05 * fs))
     s1 = min(len(x), first_15pct + int(0.25 * fs))
-    env = short_rms(x[s0:s1], win, hop)
+    env = short_rms(_analytic_env(x[s0:s1]), win, hop)
     if len(env) == 0 or env.max() <= 0.0:
+        return first_1pct, first_1pct
+    # Gate out Hilbert's acausal 1/(pi*t) pre-ringing before the signal itself has ever risen
+    cum_peak = np.maximum.accumulate(np.abs(x[s0:s1]))
+    raw_pk = float(cum_peak[-1]) if len(cum_peak) else 0.0
+    if raw_pk > 0.0:
+        idx_end = np.arange(0, len(cum_peak) - win + 1, hop) + win - 1
+        env = np.where(cum_peak[idx_end] >= 0.04 * raw_pk, env, 0.0)
+    if env.max() <= 0.0:
         return first_1pct, first_1pct
     pk_idx = int(np.argmax(env))
     pk_val = float(env[pk_idx])
@@ -379,6 +405,83 @@ def band_powers_in_window(
             continue
         out[key] = float(np.sum(spec[sel]) * scale)
     return out
+
+
+def band_power_slice(
+    x: np.ndarray, anchor: int, fs: int, t0: float, t1: float, lo: float, hi: float
+) -> float | None:
+    """Windowed mean power (linear) in [lo, hi) Hz over [t0, t1] s from anchor.
+
+    Uses a Hann window when t0 > 2 ms so loud low fundamentals cut mid-cycle cannot leak
+    into quiet high-frequency decay bands (e.g. 4.5-12 kHz). For onset windows (t0 <= 2 ms),
+    tapers only the right edge so the initial attack transient keeps full weight.
+    """
+    a = anchor + int(t0 * fs)
+    b = anchor + int(t1 * fs)
+    if a < 0 or b > len(x) or (b - a) < 16:
+        return None
+    nyq = 0.48 * fs
+    if lo >= nyq or hi <= lo:
+        return None
+    seg = x[a:b]
+    n = len(seg)
+    if t0 > 0.002:
+        w = np.hanning(n)
+    else:
+        w = np.ones(n, dtype=np.float64)
+        ntap = max(2, n // 4)
+        w[-ntap:] = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, ntap)))
+    w_pow = float(np.sum(w * w))
+    if w_pow <= 0.0:
+        return None
+    nfft = 1 << max(int(math.ceil(math.log2(n))) + 1, 10)
+    spec = np.abs(np.fft.rfft(seg * w, nfft)) ** 2
+    f = np.fft.rfftfreq(nfft, 1.0 / fs)
+    sel = (f >= lo) & (f < min(hi, nyq))
+    if not sel.any():
+        return None
+    return float(np.sum(spec[sel]) * (2.0 / (nfft * w_pow)))
+
+
+def double_attack_score(x: np.ndarray, anchor: int, fs: int, f0: float | None = None) -> dict:
+    """Measure isolated aperiodic 4-18 kHz secondary attack spikes at 18-60 ms post-anchor.
+
+    Returns {score_db, t_ms, rel_pk_db}: prominence of the strongest brief HF rebound within
+    12 dB of the initial 0-10 ms attack peak, discounted by any periodic string-kink repeat one
+    fundamental period (T0) later so clean electric pickup waveforms never false-fire.
+    """
+    i0 = max(0, anchor - int(0.010 * fs))
+    i1 = min(len(x), anchor + int(0.105 * fs))
+    if i1 - i0 < int(0.045 * fs):
+        return {"score_db": 0.0, "t_ms": -1, "rel_pk_db": -99.0}
+    bp = bandpass_fft(x[i0:i1], fs, 4000.0, 18000.0)
+    off = anchor - i0
+    win = max(1, int(0.002 * fs))
+    hop = max(1, int(0.001 * fs))
+    n_fr = min(85, max(0, (len(bp) - off - win) // hop))
+    if n_fr < 30:
+        return {"score_db": 0.0, "t_ms": -1, "rel_pk_db": -99.0}
+    env = np.array(
+        [db(np.sqrt(np.mean(bp[off + k * hop : off + k * hop + win] ** 2))) for k in range(n_fr)],
+        dtype=np.float64,
+    )
+    atk_pk = float(np.max(env[:10]))
+    t0_ms = int(round(1000.0 / f0)) if (f0 and f0 > 30.0) else 0
+    best_score, best_t, best_rel = 0.0, -1, -99.0
+    for k in range(18, min(60, n_fr - 3)):
+        pre = float(np.min(env[max(5, k - 8) : k - 1]))
+        post = float(np.min(env[k + 2 : min(n_fr, k + 10)]))
+        prom = min(env[k] - pre, env[k] - post)
+        if 3 <= t0_ms <= 25 and k + t0_ms + 1 < n_fr:
+            next_cyc = float(np.max(env[k + t0_ms - 1 : k + t0_ms + 2]))
+            aperiodic = env[k] - next_cyc
+        else:
+            aperiodic = prom
+        score = max(0.0, min(prom, aperiodic))
+        rel = env[k] - atk_pk
+        if rel >= -12.0 and score > best_score:
+            best_score, best_t, best_rel = float(score), int(k), float(rel)
+    return {"score_db": best_score, "t_ms": best_t, "rel_pk_db": best_rel}
 
 
 def is_take_cut(x_raw: np.ndarray, anchor: int, fs: int) -> bool:
@@ -796,17 +899,36 @@ def attack_metrics(
     if ring_w is None:
         is_short = dur < 0.35
         ring_w = (0.06, min(0.25, dur - 0.01)) if is_short else (0.20, min(1.00, dur - 0.02))
-    seg = x[a:min(len(x), a + int(1.1 * fs))]
-    if len(seg) < int(0.06 * fs):
+    seg_len = min(len(x) - a, int(1.1 * fs))
+    if seg_len < int(0.06 * fs):
         return {}
+    # Pad before `a` and after `a + seg_len` and taper ONLY the outer padding edges so
+    # `bandpass_fft` never sees a step discontinuity at `x[a]` (which otherwise leaks
+    # -15..-20 dB of fake 2-12 kHz energy when a low-f0 wave is nonzero at `a`).
+    pad_pre = min(a, int(0.030 * fs))
+    pad_post = min(len(x) - (a + seg_len), int(0.030 * fs))
+    raw_pad = x[a - pad_pre:a + seg_len + pad_post].astype(np.float64, copy=True)
+    # If `a` is near sample 0 with little real pre-roll, prepend zeros + gentle taper before `a`
+    # only on the padded region; if `pad_pre >= 2 ms`, cosine-taper the outermost half of `pad_pre`.
+    t_pre = min(pad_pre // 2, int(0.015 * fs))
+    if t_pre > 1:
+        raw_pad[:t_pre] *= 0.5 * (1.0 - np.cos(np.pi * np.arange(t_pre) / t_pre))
+    elif pad_pre == 0:
+        # Cut right at sample 0: subtract nothing, just zero-pad on the left so FFT wrap doesn't collide
+        pass
+    t_post = min(max(pad_post, int(0.010 * fs)), len(raw_pad) // 4)
+    if t_post > 1:
+        raw_pad[-t_post:] *= 0.5 * (1.0 + np.cos(np.pi * np.arange(t_post) / t_post))
+    seg = x[a:a + seg_len]
     w2 = max(1, int(0.002 * fs))
     h = max(1, int(0.0005 * fs))
     w5 = max(1, int(0.005 * fs))
     n60 = min(len(seg), int(0.060 * fs))
     n25 = min(len(seg), int(0.025 * fs))
-    bp_low = bandpass_fft(seg, fs, 60.0, 1600.0)
-    bp_25 = bandpass_fft(seg, fs, 2000.0, 5000.0)
-    bp_512 = bandpass_fft(seg, fs, 5000.0, 12000.0)
+    sl = slice(pad_pre, pad_pre + seg_len)
+    bp_low = bandpass_fft(raw_pad, fs, 60.0, 1600.0)[sl]
+    bp_25 = bandpass_fft(raw_pad, fs, 2000.0, 5000.0)[sl]
+    bp_512 = bandpass_fft(raw_pad, fs, 5000.0, 12000.0)[sl]
     r0, r1 = int(ring_w[0] * fs), min(len(seg), int(ring_w[1] * fs))
     ring_rms = float(np.sqrt(np.mean(seg[r0:r1] ** 2))) if r1 > r0 + 16 else float(np.sqrt(np.mean(seg ** 2)))
     low_pk_60 = float(np.max(short_rms(bp_low[:n60], w5, h)))
@@ -817,7 +939,7 @@ def attack_metrics(
     b25_60 = float(np.sqrt(np.mean(bp_25[:n60] ** 2)))
     b512_60 = float(np.sqrt(np.mean(bp_512[:n60] ** 2)))
     n40 = min(len(seg), int(0.040 * fs))
-    bp_hf = bandpass_fft(seg[:n40], fs, 2000.0, 10000.0)
+    bp_hf = bandpass_fft(raw_pad, fs, 2000.0, 10000.0)[pad_pre:pad_pre + n40]
     env_lf = short_rms(bp_low[:n40], w2, h)
     env_hf = short_rms(bp_hf, w2, h)
     t_lf = (int(np.argmax(env_lf >= 0.5 * env_lf.max())) * h / fs * 1000.0) if env_lf.max() > 0 else 0.0
@@ -1024,6 +1146,30 @@ def audit_pair(
                 f_lo=40.0,
                 f_hi=10000.0,
             )
+
+    # --- Secondary / double attack click check (18-60 ms post-anchor, 4-18 kHz) ---
+    da_r = double_attack_score(xr, ar, fsr, f0)
+    da_c = double_attack_score(xc_m, ac, fsc, f0)
+    da_diff = da_c["score_db"] - da_r["score_db"]
+    double_attack_info = {
+        "cand_db": round(da_c["score_db"], 1),
+        "ref_db": round(da_r["score_db"], 1),
+        "diff_db": round(da_diff, 1),
+        "t_ms": da_c["t_ms"],
+        "rel_pk_db": round(da_c["rel_pk_db"], 1),
+    }
+    if not take_cut and da_c["score_db"] >= 10.0 and da_diff >= 6.0 and da_c["rel_pk_db"] >= -10.0:
+        sev = "BLOCK" if (da_c["score_db"] >= 14.0 and da_diff >= 8.0 and da_c["rel_pk_db"] >= -7.0) else "WARN"
+        add(
+            "DOUBLE_ATTACK",
+            sev,
+            f"Secondary 4-18 kHz attack spike at {da_c['t_ms']} ms: {da_c['score_db']:.1f} dB prominent ({da_c['rel_pk_db']:+.1f} dB re attack, {da_diff:+.1f} dB over take)",
+            diff_db=round(da_diff, 1),
+            t0=0.0,
+            t1=0.06,
+            f_lo=2000.0,
+            f_hi=18000.0,
+        )
 
     # --- 2. Attack Punch, HF Burst (0-60 ms), & Arrival Synchrony ---
     is_short = dur_r < 0.35
@@ -1515,6 +1661,7 @@ def audit_pair(
         "brightness_db": {"ref": round(br_r, 2) if br_r is not None else None,
                           "cand": round(br_c, 2) if br_c is not None else None},
         "bass_hollow_db": bass_hollow_info,
+        "double_attack": double_attack_info,
         "verdict": verdict,
         "findings": findings,
     }
@@ -2349,10 +2496,10 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict], scope: str | None 
                 gain = 10.0 ** ((loudness_a_db(xr, ar, fsr) - loudness_a_db(xc, ac, fsc)) / 20.0)
                 xc = xc * gain
                 lo, hi = float(params["lo"]), float(params["hi"])
-                sr = bandpass_fft(xr[ar + int(t0 * fsr):ar + int(t1 * fsr)], fsr, lo, hi)
-                sc = bandpass_fft(xc[ac + int(t0 * fsc):ac + int(t1 * fsc)], fsc, lo, hi)
-                if len(sr) > 16 and len(sc) > 16:
-                    v = float(db_pow(np.mean(sc ** 2)) - db_pow(np.mean(sr ** 2)))
+                pr = band_power_slice(xr, ar, fsr, t0, t1, lo, hi)
+                pc = band_power_slice(xc, ac, fsc, t0, t1, lo, hi)
+                if pr is not None and pc is not None:
+                    v = float(db_pow(pc) - db_pow(pr))
             elif kind == "attack_burst":
                 b = params.get("band", "5-12k")
                 k = "burst_2_5k_re_ring_db" if b == "2-5k" else "burst_5_12k_re_ring_db"
@@ -2386,6 +2533,8 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict], scope: str | None 
                         v = bc - br
             elif kind == "bass_hollow":
                 v = t.get("bass_hollow_db", {}).get("diff_db")
+            elif kind == "double_attack":
+                v = t.get("double_attack", {}).get("diff_db")
             elif kind == "decay_window":
                 lo, hi = float(params.get("lo", 60.0)), float(params.get("hi", 600.0))
                 t0, t1 = float(params["t0"]), float(params["t1"])
@@ -2396,11 +2545,11 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict], scope: str | None 
                 ar, _ = find_anchor(xr, fsr)
                 ac, _ = find_anchor(xc, fsc)
                 def _win_drop(x, a, fs):
-                    s1 = bandpass_fft(x[a + int(t0 * fs):a + int(t1 * fs)], fs, lo, hi)
-                    s2 = bandpass_fft(x[a + int(t2 * fs):a + int(t3 * fs)], fs, lo, hi)
-                    if len(s1) < 16 or len(s2) < 16:
+                    p1 = band_power_slice(x, a, fs, t0, t1, lo, hi)
+                    p2 = band_power_slice(x, a, fs, t2, t3, lo, hi)
+                    if p1 is None or p2 is None:
                         return None
-                    return float(db_pow(np.mean(s1 ** 2)) - db_pow(np.mean(s2 ** 2)))
+                    return float(db_pow(p1) - db_pow(p2))
                 dr, dc = _win_drop(xr, ar, fsr), _win_drop(xc, ac, fsc)
                 if dr is not None and dc is not None:
                     v = dc - dr

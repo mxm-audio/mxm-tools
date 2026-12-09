@@ -300,6 +300,110 @@ class AuditTests(unittest.TestCase):
         self.assertIn("FLAT_VELOCITY_TIMBRE", codes, res["findings"])
         self.assertIn("CLIPPING", codes, res["findings"])
 
+    def test_play_smoke_brightness_reads_a_faint_treble_through_the_cut(self):
+        # A flageolet's 1.6-10 kHz lies 60-70 dB under its lows. Cut while it sounds, an untapered
+        # note's step leaked 10-30 dB over that, by where the cut fell in the wave (the strings'
+        # harmonics, 2026-12-07): wherever it falls, the treble is read within 3 dB.
+        fs = 48000
+        t = np.arange(int(0.25 * fs)) / fs
+        rise = np.minimum(t / 0.01, 1.0)
+        for f0 in (196.0, 207.7, 220.0, 233.1):
+            x = rise * np.exp(-t / 0.8) * (np.sin(2 * np.pi * f0 * t)
+                                            + 10 ** (-70 / 20) * np.sin(2 * np.pi * 3100 * t))
+            self.assertAlmostEqual(play_smoke.brightness_db(x, fs), -70.0, delta=3.0, msg=f0)
+
+    def test_play_smoke_takes_the_loud_note_not_a_swell_after_it(self):
+        # vel_ramp.wav's loud note is 2.0 s after its first. A key-up swell after it, darker than
+        # every note (a string ringing along, 2026-12-07), was taken for it and read a flat ramp.
+        fs = 48000
+        t = np.arange(int(0.9 * fs)) / fs
+        rise = np.minimum(t / 0.01, 1.0)
+
+        def tone(g, hf_db, n):
+            return g * rise[:n] * np.exp(-t[:n] / 0.8) * (
+                np.sin(2 * np.pi * 220 * t[:n]) + 10 ** (hf_db / 20) * np.sin(2 * np.pi * 3100 * t[:n]))
+
+        gap = np.zeros(int(0.1 * fs))
+        x = np.concatenate([tone(0.1, -30, len(t)), gap, tone(0.3, -25, len(t)), gap,
+                            tone(0.9, -20, len(t)), gap, tone(0.5, -45, int(0.6 * fs))])
+        d = self.dir / "swelling"
+        d.mkdir()
+        write_wav_f32(d / "vel_ramp.wav", x, fs)
+        findings = play_smoke.audit_smoke(d)["findings"]
+        self.assertNotIn("FLAT_VELOCITY_TIMBRE", {f["code"] for f in findings}, findings)
+
+    def test_play_smoke_catches_a_key_level_step(self):
+        # A chromatic run whose third key is 14 dB under its neighbours (an open string under its
+        # first fret, the owner 2026-12-06) blocks; the same run even passes.
+        fs = 48000
+        gap = np.zeros(int(0.1 * fs))
+
+        def run(gains):
+            notes = []
+            for i, g in enumerate(gains):
+                f0 = 82.4 * 2 ** (i / 12)
+                notes += [synth_pluck(fs=fs, f0=f0, dur=0.5, lead_s=0.0, seed=i) * g, gap]
+            return np.concatenate([np.zeros(int(0.05 * fs))] + notes + [np.zeros(int(1.5 * fs))])
+
+        for name, gains, verdict in (("step", [0.5, 0.5, 0.1, 0.5, 0.5], "BLOCK"),
+                                     ("even", [0.5, 0.45, 0.5, 0.55, 0.5], "PASS")):
+            d = self.dir / name
+            d.mkdir()
+            write_wav_f32(d / "steps.wav", run(gains), fs)
+            res = play_smoke.audit_smoke(d)
+            self.assertEqual(res["verdict"], verdict, res["findings"])
+            if verdict == "BLOCK":
+                self.assertIn("KEY_LEVEL_STEP", {f["code"] for f in res["findings"]})
+
+    def test_play_smoke_finds_a_note_at_the_first_sample(self):
+        # A render starts on its first note: a scale whose first note, at sample 0, is 26 dB under
+        # the rest blocks (it was never found, and the other three compared alone, 2026-12-07).
+        fs = 48000
+        notes = [synth_pluck(fs=fs, f0=f0, dur=1.0, lead_s=0.0, seed=i) * g
+                 for i, (f0, g) in enumerate(((82.4, 0.02), (146.8, 0.4), (246.9, 0.4), (329.6, 0.4)))]
+        d = self.dir / "first"
+        d.mkdir()
+        write_wav_f32(d / "scale.wav", np.concatenate(notes + [np.zeros(int(0.5 * fs))]), fs)
+        res = play_smoke.audit_smoke(d)
+        self.assertIn("REGISTER_LEVEL_JUMP", {f["code"] for f in res["findings"]}, res["findings"])
+        self.assertEqual(play_smoke.segment_hits(notes[1], fs)[0], 0)
+
+    def test_play_smoke_blocks_a_key_up_that_swells(self):
+        # A note held 0.4 s whose key-up lets something it filled ring 8 dB over it (a string
+        # ringing along at Open strings 100 %, 2026-12-07) blocks; a damped key-up passes.
+        fs = 48000
+        t = np.arange(int(1.6 * fs)) / fs
+        note = 0.3 * np.sin(2 * np.pi * 220 * t) * np.exp(-t / 0.8)
+        up = t >= 0.4
+        damped = note * np.where(up, np.exp(-(t - 0.4) / 0.02), 1.0)
+        ring = np.where(up, 2.5 * 0.3 * np.exp(-0.4 / 0.8) * np.sin(2 * np.pi * 220 * t)
+                        * np.exp(-(t - 0.4) / 0.3), 0.0)
+        for name, x, swell in (("swell", damped + ring, True), ("clean", damped, False)):
+            d = self.dir / name
+            d.mkdir()
+            write_wav_f32(d / "release.wav", x, fs)
+            codes = {f["code"] for f in play_smoke.audit_smoke(d)["findings"]}
+            self.assertEqual("KEY_UP_SWELL" in codes, swell, (name, codes))
+
+    def test_play_smoke_steps_hold_a_low_spiky_note_as_one(self):
+        # A pickup's low string is a spike a period (D2's 13.6 ms, longer than a 10 ms window): a
+        # window between two spikes dips 15 dB, the next one counted a new key, and the key after
+        # it missed (the strings' electrics, 2026-12-07: a "7 dB step" that was D2 against its own
+        # ring). An even run of such keys passes.
+        fs = 48000
+        t = np.arange(int(0.5 * fs)) / fs
+        notes = []
+        for i in range(8):
+            f0 = 73.4 * 2 ** (i / 12)
+            phase = (t * f0) % 1.0
+            spikes = np.exp(-0.5 * ((phase - 0.5) / 0.03) ** 2) - 0.075
+            notes += [0.5 * spikes * np.exp(-t / 1.5), np.zeros(int(0.1 * fs))]
+        d = self.dir / "spiky"
+        d.mkdir()
+        write_wav_f32(d / "steps.wav", np.concatenate(notes + [np.zeros(int(1.5 * fs))]), fs)
+        res = play_smoke.audit_smoke(d)
+        self.assertNotIn("KEY_LEVEL_STEP", {f["code"] for f in res["findings"]}, res["findings"])
+
     def test_cut_take_skips_attack_false_positives(self):
         # Reference cut right at sample 0 mid-waveform (creates an artificial step click at sample 0)
         full = synth_pluck(f0=311.1, click_gain=0.05, lead_s=0.05, seed=1)
@@ -745,6 +849,100 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(bh and bh[0]["severity"] == "BLOCK", res_bh["findings"])
         res_bh_ok = self._pair(ref_bh, ref_bh, f0=130.8, row="neck mf", col="C3")
         self.assertNotIn("BASS_HOLLOW", {f["code"] for f in res_bh_ok["findings"]}, res_bh_ok["findings"])
+
+    def test_owner_note_band_windowed_against_low_f0_leakage(self):
+        """Owner-note band checks must window non-onset slices so a loud low fundamental
+        cut mid-cycle cannot leak spectral sidelobes into quiet 4.5-12 kHz decay bands."""
+        fs = 48000
+        n = int(0.80 * fs)
+        t = np.arange(n) / fs
+        pre = np.zeros(int(0.02 * fs))
+        # Loud 110 Hz fundamental + faint 6 kHz decay harmonic (-36 dB in ref, -56 dB in cand)
+        low = 0.6 * np.sin(2 * np.pi * 110.0 * t) * np.exp(-t / 1.0)
+        ref_hi = 0.010 * np.sin(2 * np.pi * 6000.0 * t) * np.exp(-t / 0.4)
+        cand_hi = 0.001 * np.sin(2 * np.pi * 6000.0 * t) * np.exp(-t / 0.4)
+        ref_p = write_wav_f32(self.dir / "leak_ref.wav", np.concatenate([pre, low + ref_hi]), fs)
+        cand_p = write_wav_f32(self.dir / "leak_cand.wav", np.concatenate([pre, low + cand_hi]), fs)
+
+        notes_tsv = self.dir / "decay_dark_notes.tsv"
+        notes_tsv.write_text(
+            "decay-dark\t^A2\\s\tband\tlo=4500,hi=12000,t0=0.06,t1=0.25,agg=median\tunder\t4\tr0\t\tDarker in the decay\n",
+            encoding="utf-8",
+        )
+        entries = [{"row": "mf", "col": "A2", "f0": 110.0, "register": "low",
+                    "reference": str(ref_p), "candidate": str(cand_p)}]
+        rep, _ = audit.run_audit(entries, self.dir / "leak_audit", "leak-check", notes=notes_tsv)
+        note = rep["owner_notes"][0]
+        self.assertEqual(note["status"], "FAIL", note)
+        self.assertLess(note["value"], -15.0, note)
+
+    def test_attack_metrics_no_low_f0_step_leakage(self):
+        """attack_metrics must pad before `anchor` so a loud low-f0 wave (e.g. double bass A1=55 Hz)
+        with nonzero amplitude at `anchor` never leaks fake 2-12 kHz edge-step energy into HF_BURST."""
+        fs = 44100
+        n = int(1.2 * fs)
+        t = np.arange(n) / fs
+        # Smoothly ramped 55 Hz low-frequency wave (zero true energy > 1 kHz), starting 20 ms before anchor
+        env = np.clip((t - 0.015) / 0.025, 0.0, 1.0)
+        low = 0.5 * env * np.sin(2 * np.pi * 55.0 * (t - 0.015)) * np.exp(-np.maximum(0.0, t - 0.04) / 1.0)
+        # Anchor lands mid-wave at t = 0.045 s where |low| is large!
+        anc = int(0.045 * fs)
+        self.assertGreater(abs(low[anc]), 0.15)
+        m_cand = audit.attack_metrics(low, anc, fs)
+        # True 2-5 kHz and 5-12 kHz burst must be far below -55 dB (previously leaked to -15 dB!)
+        self.assertLess(m_cand["burst_2_5k_re_ring_db"], -55.0, m_cand)
+        self.assertLess(m_cand["burst_5_12k_re_ring_db"], -55.0, m_cand)
+        # Against a reference with a genuine -22 dB 2-10 kHz fretboard slap at t=0.026 s (11 ms after onset), HF_BURST must BLOCK!
+        rng = np.random.default_rng(7)
+        slap = rng.standard_normal(n) * np.exp(-((t - 0.026) / 0.004) ** 2)
+        slap = audit.bandpass_fft(slap, fs, 2000.0, 10000.0)
+        slap *= 0.04 / (np.max(np.abs(slap)) + 1e-12)
+        ref = low + slap
+        res = self._pair(ref, low, f0=55.0, row="ff", col="A1")
+        hfs = [f for f in res["findings"] if f["code"] == "HF_BURST" and f["severity"] == "BLOCK"]
+        self.assertTrue(hfs, res["findings"])
+
+    def test_find_anchor_low_f0_swell_ignores_zero_crossings(self):
+        """find_anchor must use the analytic envelope so a slowly swelling low-f0 bass tone
+        (e.g. C2 = 65.4 Hz resonating on A0) never traps the backward walk on a zero-crossing."""
+        fs = 44100
+        n = int(0.8 * fs)
+        t = np.arange(n) / fs
+        onset_s = 0.025
+        dt = np.maximum(0.0, t - onset_s)
+        # Slow 100 ms rise on a pure 65.4 Hz sine wave (zero crossings every 7.6 ms!)
+        env = (1.0 - np.exp(-dt / 0.045)) * np.exp(-dt / 0.6) * (t >= onset_s)
+        x = env * np.sin(2.0 * np.pi * 65.4 * dt)
+        anc, _ = audit.find_anchor(x, fs)
+        anc_ms = anc * 1000.0 / fs
+        # Previously trapped near the peak (~95 ms) at a zero-crossing; must land near 25-33 ms!
+        self.assertLess(anc_ms, 38.0, f"anchor drifted late to {anc_ms:.1f} ms")
+        self.assertGreater(anc_ms, 22.0, f"anchor landed early at {anc_ms:.1f} ms")
+
+    def test_double_attack_blocks_secondary_click_and_ignores_clean_pluck(self):
+        """DOUBLE_ATTACK must BLOCK an isolated 4-18 kHz secondary click at 26 ms post-onset
+        (e.g. abrupt pick follow-through corner) and pass a clean pluck without secondary spike."""
+        fs = 48000
+        lead_s = 0.05
+        ref = synth_pluck(fs=fs, f0=92.5, dur=1.5, click_gain=0.22, lead_s=lead_s, seed=11)
+        clean = synth_pluck(fs=fs, f0=92.5, dur=1.5, click_gain=0.22, lead_s=lead_s, seed=12)
+        cand = clean.copy()
+        # Inject an isolated 2 ms broadband 4-18 kHz secondary click 26 ms after onset
+        t = np.arange(len(cand), dtype=np.float64) / fs
+        rng = np.random.default_rng(13)
+        burst = audit.bandpass_fft(rng.standard_normal(len(cand)), fs, 4500.0, 16000.0)
+        burst *= np.exp(-((t - (lead_s + 0.026)) / 0.0008) ** 2)
+        burst *= 0.20 / (np.max(np.abs(burst)) + 1e-12)
+        cand += burst
+
+        res_bad = self._pair(ref, cand, f0=92.5, row="pp", col="Gb2")
+        da_bad = [f for f in res_bad["findings"] if f["code"] == "DOUBLE_ATTACK"]
+        self.assertTrue(da_bad and da_bad[0]["severity"] == "BLOCK", res_bad["findings"])
+        self.assertGreater(res_bad["double_attack"]["diff_db"], 8.0, res_bad["double_attack"])
+
+        res_ok = self._pair(ref, clean, f0=92.5, row="pp", col="Gb2")
+        da_ok = [f for f in res_ok["findings"] if f["code"] == "DOUBLE_ATTACK"]
+        self.assertFalse(da_ok, res_ok["findings"])
 
 
 if __name__ == "__main__":

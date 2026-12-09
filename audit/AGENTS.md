@@ -18,8 +18,12 @@ before an A/B listening page reaches the owner (2026-12-02).
   `../sheets/sheets.py zoom --ref-on/--cand-on` on the top N faults (`--zooms`), and evaluates
   instrument-specific `owner_notes.tsv` regression checks (`--notes`, optional `--notes-scope <prefix>`
   to isolate one instrument's rows; kinds `band`, `attack_burst`, `punch`, `buzz`, `nasal`,
-  `brightness`, `bass_hollow`, `decay_window`; supports `agg=worst|median` and `min_fail=N`).
-  Universal detectors also include `SECONDARY_DECAY` (two-stage muted decay 140–400 ms) and
+  `brightness`, `bass_hollow`, `double_attack`, `decay_window`; supports `agg=worst|median` and `min_fail=N`;
+  `band`/`decay_window` use Hann-windowed `band_power_slice` on non-onset slices and right-tapered
+  onset slices so loud low fundamentals never leak sidelobes into quiet high-frequency decay bands).
+  Universal detectors also include `DOUBLE_ATTACK` (isolated aperiodic 4–18 kHz secondary transient
+  at 18–60 ms post-anchor, discounted by `T0` periodicity so electric pickup kinks do not false-fire),
+  `SECONDARY_DECAY` (two-stage muted decay 140–400 ms) and
   `BASS_HOLLOW` (40–220 Hz excess over 220–1600 Hz on `f0 < 320 Hz`). Supports `--law` (and `--law-corpus
   <wav_dir|tsv>` with `--law-cache <json>`, including headerless multi-pickup `takes.tsv` stratified
   as `<pickup> <layer>`) to judge timbre, tonal brightness tilt (`TONE_BRIGHTNESS`, gated to
@@ -34,7 +38,17 @@ before an A/B listening page reaches the owner (2026-12-02).
   `blind_key.json` for an independent audio-capable multimodal critic pass.
 - `play_smoke.py`: Tier-2 real-play smoke check on rendered plugin presets (`scale.wav`,
   `vel_ramp.wav`, `chord.wav`, `release.wav` or single WAV): clipping, DC, runaway/stuck tail,
-  flat velocity timbre, dark default filter, register level jumps, weak damper release.
+  flat velocity timbre, dark default filter, register level jumps, weak damper release, a key-up
+  louder than the note it ends (`KEY_UP_SWELL`, `release.wav`'s key up 0.4 s after its note: a string
+  ringing along that the note filled, 2026-12-07); and, given an optional `steps.wav` (a chromatic run
+  across the low strings), a level step between neighbouring keys (`KEY_LEVEL_STEP`, over 6 dB a
+  warning, over 9 a block; the owner, 2026-12-06: an open string 14 dB under its first fret, which a
+  scale of open strings never plays), its onsets found on a window longer than a low key's period
+  (`STEP_WIN_S`). Onsets (`segment_hits`) are found with silence laid before the file, so a render's
+  first note, at its first sample, counts. Velocity brightness (`brightness_db`) tapers each note
+  to zero at its cut, never with a Hann window that would weigh its attack out (a cut while it
+  sounds leaked over a flageolet's faint treble, 2026-12-07), and takes the loud note 2.0 s after
+  the first, not the last hit (a key-up swell after it is a hit too).
 - `vet_corpus.py`: corpus hygiene, Huber outlier weighting, smooth `(note, dynamic)` Gaussian-kernel
   law curves, and medoid A/B selector for inconsistent human-recorded datasets. Checks same-pitch
   peers across strings before quarantining an outlier so reproducible instrument body/wolf modes
@@ -70,7 +84,12 @@ before an A/B listening page reaches the owner (2026-12-02).
   release) or a click-free attack's later pitch-period bursts for the release; `CLIPPING` flags
   rail-clipped/flat-topped candidates or over-0-dBFS renders against takes with headroom (`<0.85`),
   without false-blocking unclipped float renders level-matched to 0-dBFS peak-normalized corpora;
-  `brightness_db` is omitted for `f0 >= 550 Hz` so high notes are never divided by sub-f0 noise.
+  `brightness_db` is omitted for `f0 >= 550 Hz` so high notes are never divided by sub-f0 noise;
+  `attack_metrics` pads `30 ms` before `anchor` (with outer-edge taper only) before `bandpass_fft`
+  so loud low-f0 waves (e.g. double bass E1–D2) nonzero at `anchor` never leak false `2-12 kHz`
+  step energy into `HF_BURST`; `find_anchor` runs `short_rms` on the FFT Hilbert analytic envelope
+  so low-f0 bass zero-crossings (e.g. 41–73 Hz) never dip below threshold and trap the backward
+  walk late on a swelling body mode.
 - **No recordings or local paths committed**: `test_audit.py` uses purely synthetic ground truth.
 - **The Iron Rule**: whenever the owner reports an audible fault that `audit.py` did not flag as
   `WARN` or `BLOCK` on that run, add or calibrate the detector here (with a synthetic test in

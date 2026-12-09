@@ -10,6 +10,10 @@ Expects a folder (or manifest) containing 4 short renders from the actual plugin
   - vel_ramp.wav : 3 hits on one mid note at vel 30, 80, 127 (1.0 s apart)
   - chord.wav    : 4-note chord held 1.0 s, then released, 1.5 s tail
   - release.wav  : 1 note held 0.4 s, key-up, 1.2 s tail (checks damper & clean silence)
+  - steps.wav    : optional, a chromatic run, one key a semitone above the last every 0.6 s across
+                   the instrument's low strings (each open string and its first fret): neighbouring
+                   keys must not step in level (an open string 14 dB under its first fret, the
+                   strings' realtime pickups, the owner 2026-12-06: "all notes below F2 are wrong")
 
 Or pass `--wav <single.wav>` for a quick single-clip hygiene + brightness + tail check.
 
@@ -32,22 +36,27 @@ sys.path.insert(0, str(HERE))
 from audit import bandpass_fft, db, db_pow, read_wav, short_rms, strip_sub_audio  # noqa: E402
 
 
-def segment_hits(x: np.ndarray, fs: int, min_gap_s: float = 0.35) -> list[int]:
+def segment_hits(x: np.ndarray, fs: int, min_gap_s: float = 0.35, win_s: float = 0.010,
+                 look_s: float = 0.040) -> list[int]:
     """Detect distinct note onsets in a smoke sequence (separated by at least min_gap_s)."""
-    win = max(1, int(0.010 * fs))
+    win = max(1, int(win_s * fs))
     hop = max(1, int(0.002 * fs))
-    env = short_rms(x, win, hop)
+    # Silence laid before the sequence, so a note starting at its first sample is found (a render
+    # starts on its first note; without it the first look_s could never be compared, 2026-12-07).
+    lead = int(look_s * fs) + win
+    env = short_rms(np.concatenate([np.zeros(lead), x]), win, hop)
     pk = float(env.max()) if len(env) else 0.0
     if pk <= 1e-6:
         return []
-    # Rising edge where 10 ms RMS jumps by >3x over previous 40 ms minimum and exceeds 3% of peak
+    # Rising edge where the window's RMS jumps 2.5x over the previous look_s's minimum and
+    # exceeds 3% of peak
     gap = int(min_gap_s / (hop / fs))
-    look = max(1, int(0.040 / (hop / fs)))
+    look = max(1, int(look_s / (hop / fs)))
     hits: list[int] = []
     i = look
     while i < len(env):
         if env[i] >= 0.03 * pk and env[i] >= 2.5 * float(np.min(env[i - look:i]) + 1e-9):
-            hits.append(i * hop)
+            hits.append(max(0, i * hop - lead))
             i += gap
         else:
             i += 1
@@ -84,12 +93,81 @@ def check_hygiene(name: str, x: np.ndarray, fs: int) -> list[dict]:
 def brightness_db(seg: np.ndarray, fs: int) -> float | None:
     if len(seg) < int(0.05 * fs):
         return None
+    # Tapered to zero at its cut (its last 40 %) and over its first 2 ms: a note cut while it
+    # sounds is a step, whose leakage stood 10 dB over a flageolet's real 1.6-10 kHz (the
+    # strings' harmonics, 2026-12-07). Not a Hann window: that would weigh the attack out.
+    n = len(seg)
+    taper = np.ones(n)
+    k_in, k_out = max(1, int(0.002 * fs)), max(1, int(0.4 * n))
+    taper[:k_in] = 0.5 - 0.5 * np.cos(np.pi * np.arange(k_in) / k_in)
+    taper[n - k_out:] = 0.5 + 0.5 * np.cos(np.pi * np.arange(1, k_out + 1) / k_out)
+    seg = seg * taper
     lo = bandpass_fft(seg, fs, 60.0, 600.0)
     hi = bandpass_fft(seg, fs, 1600.0, 10000.0)
     p_lo, p_hi = float(np.mean(lo ** 2)), float(np.mean(hi ** 2))
     if p_lo <= 1e-20 or p_hi <= 1e-20:
         return None
     return float(db_pow(p_hi) - db_pow(p_lo))
+
+
+# A semitone between neighbouring keys moves a real instrument's level a few dB at most (a body
+# mode under one of them); a step past these is a fault, as an open string's 14 dB under its first
+# fret was (the strings' realtime pickups, 2026-12-06).
+STEP_WARN_DB = 6.0
+STEP_BLOCK_DB = 9.0
+# A run's onsets are found on a window longer than its lowest key's period: a picked low string at
+# a pickup is a spike a period (D2's 13.6 ms), and a 10 ms window between two spikes dips 15 dB,
+# its next window counted a new key (2026-12-07). 40 ms holds E1's period with room.
+STEP_WIN_S = 0.040
+
+
+def check_steps(x: np.ndarray, fs: int) -> list[dict]:
+    """steps.wav: the level of each key's first 150 ms against its neighbour's."""
+    hits = segment_hits(x, fs, min_gap_s=0.4, win_s=STEP_WIN_S, look_s=2 * STEP_WIN_S)
+    if len(hits) < 2:
+        return []
+    n = int(0.15 * fs)
+    lvls = [float(db(np.sqrt(np.mean(x[h:h + n] ** 2)))) for h in hits]
+    steps = [(abs(b - a), i, a, b) for i, (a, b) in enumerate(zip(lvls, lvls[1:]))]
+    worst, i, a, b = max(steps)
+    if worst <= STEP_WARN_DB:
+        return []
+    return [{
+        "code": "KEY_LEVEL_STEP",
+        "severity": "BLOCK" if worst > STEP_BLOCK_DB else "WARN",
+        "msg": f"steps.wav: key {i + 1} to {i + 2} of the run steps {b - a:+.1f} dB ({a:.1f} to {b:.1f} dBFS); "
+               f"{sum(1 for s in steps if s[0] > STEP_WARN_DB)} of {len(steps)} neighbours over {STEP_WARN_DB:.0f} dB",
+    }]
+
+
+# release.wav's key goes up 0.4 s after its note starts. Whatever the instrument's release, the
+# sound after a key-up is never louder than the note held before it: a string ringing along
+# through the body that a held note filled sounded 8-15 dB over it once the note was damped
+# (the strings' nylon guitar at Open strings 100 %, 2026-12-07).
+KEY_UP_S = 0.4
+SWELL_WARN_DB = 3.0
+SWELL_BLOCK_DB = 6.0
+
+
+def check_key_up(x: np.ndarray, fs: int, onset: int) -> list[dict]:
+    """release.wav: the loudest 40 ms in the 0.4 s after the key-up against the held note's last 100 ms."""
+    up = onset + int(KEY_UP_S * fs)
+    held = x[up - int(0.1 * fs):up]
+    after = x[up + int(0.02 * fs):up + int(0.4 * fs)]
+    w = int(0.040 * fs)
+    if len(held) < w or len(after) < w:
+        return []
+    before = float(db(np.sqrt(np.mean(held ** 2))))
+    loudest = float(db(float(short_rms(after, w, max(1, w // 4)).max())))
+    rise = loudest - before
+    if rise <= SWELL_WARN_DB:
+        return []
+    return [{
+        "code": "KEY_UP_SWELL",
+        "severity": "BLOCK" if rise > SWELL_BLOCK_DB else "WARN",
+        "msg": f"release.wav: {rise:+.1f} dB louder after the key-up than the held note ({before:.1f} to "
+               f"{loudest:.1f} dBFS): something the note filled rings on undamped",
+    }]
 
 
 def audit_smoke(target: Path) -> dict:
@@ -101,7 +179,7 @@ def audit_smoke(target: Path) -> dict:
         checked.append(target.name)
         findings += check_hygiene(target.name, x, fs)
     else:
-        for fname in ("scale.wav", "vel_ramp.wav", "chord.wav", "release.wav"):
+        for fname in ("scale.wav", "vel_ramp.wav", "chord.wav", "release.wav", "steps.wav"):
             p = target / fname
             if not p.exists():
                 continue
@@ -114,8 +192,13 @@ def audit_smoke(target: Path) -> dict:
                 hits = segment_hits(xc, fs)
                 if len(hits) >= 2:
                     n25 = int(0.25 * fs)
+                    # The loudest hit is the one 2.0 s after the first (the file's layout): a
+                    # key-up that swells is found as a hit too, and was taken for it (2026-12-07).
+                    loud = min(hits[1:], key=lambda h: abs(h - hits[0] - 2 * fs))
+                    if abs(loud - hits[0] - 2 * fs) > int(0.2 * fs):
+                        loud = hits[-1]
                     b_soft = brightness_db(xc[hits[0]:hits[0] + n25], fs)
-                    b_loud = brightness_db(xc[hits[-1]:hits[-1] + n25], fs)
+                    b_loud = brightness_db(xc[loud:loud + n25], fs)
                     if b_soft is not None and b_loud is not None:
                         delta = b_loud - b_soft
                         if delta < 2.0:
@@ -144,10 +227,14 @@ def audit_smoke(target: Path) -> dict:
                             "msg": f"scale.wav: {span:.1f} dB level spread across notes ({min(lvls):.1f} to {max(lvls):.1f} dBFS)",
                         })
 
+            elif fname == "steps.wav":
+                findings += check_steps(xc, fs)
+
             elif fname == "release.wav":
                 hits = segment_hits(xc, fs)
                 if hits:
                     h0 = hits[0]
+                    findings += check_key_up(xc, fs, h0)
                     # Check that sound decays meaningfully by the end of the release tail
                     if len(xc) - h0 > int(1.0 * fs):
                         early = float(db(np.sqrt(np.mean(xc[h0:h0 + int(0.2 * fs)] ** 2))))
