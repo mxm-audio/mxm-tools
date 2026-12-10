@@ -1,0 +1,15 @@
+[package]
+name = "mxm-synthetic-audio"
+description = "Synthetic recordings with exact pitch ground truth, for the pitch editor's analysis. Ships nothing into a plugin."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+mxm-audio-file.workspace = true
+mxm-fft.workspace = true
+mxm-rng.workspace = true

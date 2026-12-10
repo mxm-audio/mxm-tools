@@ -11,8 +11,12 @@ is its `AGENTS.md`, "Look before reporting"; this folder is the tool every produ
 
 ## Ownership
 
-- `sheets.py`: the tool. Its docstring is the manual: the manifest's columns, every sheet, the
-  summary, `zoom`.
+- `sheets.py`: the tool. Its docstring is the manual: the manifest's columns, every sheet
+  (including `attack-wave` for 0-25 ms waveform + >2 kHz envelope, and `vel-diff` for loud-minus-soft
+  velocity contrast), the summary, `zoom` (supports `--ref-on` / `--cand-on` ms overrides for exact
+  audit anchor alignment), and `set --onsets audit.json`: each pair the audit anchored timed from its
+  anchors less `ONSET_LEAD`, for a set whose takes carry hiss and whose models a quiet lead-in (by 1 % of
+  the peak they start tens of ms apart).
 - `test_sheets.py`: its test, on a set it makes (six struck tones, one candidate flat, one noisy).
 
 ## Local Contracts

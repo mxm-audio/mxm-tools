@@ -372,58 +372,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clack-common"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f6a27523c0b3563da8286628d3f3a54fde73de3190d28586c2c314c3bdad1e6"
-dependencies = [
- "bitflags 2.13.1",
- "clap-sys",
-]
-
-[[package]]
-name = "clack-extensions"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d97d8b4cab1975314c053b9ec35575c5cccd8c7b3db37b21cbe435be6174416"
-dependencies = [
- "bitflags 2.13.1",
- "clack-common",
- "clack-host",
- "clack-plugin",
- "clap-sys",
-]
-
-[[package]]
-name = "clack-host"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f0d9f10d8ea9b1b79863aefb41fb8eae144db8491557cc58f91e16c8be32e55"
-dependencies = [
- "clack-common",
- "clack-plugin",
- "clap-sys",
- "libloading",
- "objc2-foundation 0.3.2",
-]
-
-[[package]]
-name = "clack-plugin"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2fa04a5185c367bfd5566e616c9c20cec2abaee9bf8a6060a3f6e44b505d5f32"
-dependencies = [
- "clack-common",
- "clap-sys",
-]
-
-[[package]]
-name = "clap-sys"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a76abbdb2907f6fd97fb6bc0b7be96b77d328f2dd9669d1075cc03369ed22154"
-
-[[package]]
 name = "clipboard-win"
 version = "5.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -451,12 +399,6 @@ checksum = "2ec7c5eb7a16992b1904d76c517d170ab353b0e0b3d5a0c81a8a0cd1037893cf"
 dependencies = [
  "bytemuck",
 ]
-
-[[package]]
-name = "com-scrape-types"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ce183b975b8fc736a20919c4002717255fbd867df575c792aeefa9a56a73ad0"
 
 [[package]]
 name = "combine"
@@ -1688,30 +1630,9 @@ dependencies = [
 name = "mxm-synthetic-audio"
 version = "0.1.0"
 dependencies = [
- "clack-extensions",
- "clack-host",
  "mxm-audio-file",
  "mxm-fft",
  "mxm-rng",
- "mxm-vst3-host",
-]
-
-[[package]]
-name = "mxm-vst3-host"
-version = "0.4.1"
-source = "git+https://github.com/mxm-audio/mxm-kit?branch=main#2ab25879f8214b557aa4fd3a1c7c5ac7d1108a8a"
-dependencies = [
- "clack-extensions",
- "clack-plugin",
- "libc",
- "libloading",
- "objc2 0.6.4",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "rtrb",
- "vst3",
- "windows-sys 0.61.2",
- "x11rb",
 ]
 
 [[package]]
@@ -3239,15 +3160,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "vst3"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e31e3fe7a6f028ded8c5a9984cf283319e6dc63572c9b71da1d4ee9d71d3b6bf"
-dependencies = [
- "com-scrape-types",
-]
 
 [[package]]
 name = "walkdir"
