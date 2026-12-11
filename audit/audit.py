@@ -51,7 +51,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-import numpy as np
+_MXM_TOOLS = Path(__file__).resolve().parent.parent
+if str(_MXM_TOOLS) not in sys.path:
+    sys.path.insert(0, str(_MXM_TOOLS))
+from mem_guard import guard_env, guard_heavy  # noqa: E402
+
+guard_env()
+
+import numpy as np  # noqa: E402
 
 # -------------------------------------------------------------------------------------------------
 # Constants (every threshold is named here and verified by test_audit.py + historical backtest)
@@ -1442,6 +1449,104 @@ def audit_pair(
                         f_hi=fhi,
                     )
 
+    # --- Periodic f0-pulsed HF buzz (phase-locked waveguide corner / sawtooth buzz in 2-10 kHz, 15-150 ms) ---
+    def pulsed_hf_buzz_index(x: np.ndarray, a: int, fs: int, f0_hz: float) -> float | None:
+        if f0_hz < 50.0 or f0_hz > 1200.0:
+            return None
+        i0 = a + int(0.015 * fs)
+        i1 = a + int(0.150 * fs)
+        if i1 > len(x) or i1 - i0 < max(64, int(3.0 * fs / f0_hz)):
+            return None
+        pk = float(np.max(np.abs(x[a:min(len(x), a + int(0.40 * fs))])))
+        if pk <= 1e-9:
+            return None
+        # Bandpass a padded window to avoid edge transients, then slice [15, 150] ms
+        p0 = max(0, i0 - int(0.010 * fs))
+        p1 = min(len(x), i1 + int(0.010 * fs))
+        hf_pad = bandpass_fft(x[p0:p1], fs, 2000.0, min(10000.0, 0.45 * fs))
+        seg = hf_pad[(i0 - p0):(i1 - p0)]
+        rms = float(np.sqrt(np.mean(seg * seg)))
+        if db(rms) - db(pk) < -42.0:
+            return None
+        env = np.abs(seg)
+        mean_env = float(np.mean(env))
+        if mean_env <= 1e-12:
+            return None
+        win = np.hanning(len(env))
+        spec = np.abs(np.fft.rfft((env - mean_env) * win))
+        freqs = np.fft.rfftfreq(len(env), 1.0 / fs)
+        m_f0 = (freqs >= 0.88 * f0_hz) & (freqs <= 1.12 * f0_hz)
+        if not np.any(m_f0):
+            return None
+        return float(np.sqrt(np.sum(spec[m_f0] ** 2)) / (mean_env * len(env) * 0.25 + 1e-12))
+
+    pulsed_buzz_info: dict[str, float | None] = {"ref": None, "cand": None, "diff": None}
+    if f0_use is not None and f0_use > 0.0:
+        pb_r = pulsed_hf_buzz_index(xr, ar, fsr, f0_use)
+        pb_c = pulsed_hf_buzz_index(xc_m, ac, fsc, f0_use)
+        if pb_r is not None and pb_c is not None:
+            pb_diff = pb_c - pb_r
+            pulsed_buzz_info = {"ref": round(pb_r, 3), "cand": round(pb_c, 3), "diff": round(pb_diff, 3)}
+            if pb_c >= 0.45 and pb_diff >= 0.20:
+                sev = "BLOCK" if (pb_c >= 0.55 and pb_diff >= 0.30) else "WARN"
+                add(
+                    "PULSED_HF_BUZZ",
+                    sev,
+                    f"Periodic f0-pulsed 2-10 kHz buzz (15-150 ms): mod={pb_c:.2f} vs take {pb_r:.2f} ({pb_diff:+.2f})",
+                    diff_db=round(pb_diff * 20.0, 1),
+                    t0=0.015,
+                    t1=0.150,
+                    f_lo=2000.0,
+                    f_hi=10000.0,
+                )
+
+    # --- A-weighted Spectral Median in 300-18000 Hz over 10-120 ms (mirrors mxm-listening) ---
+    # Catches "woody/dull, missing metallic sound" where A-weighted energy sits near 600-850 Hz
+    # instead of 1400-2000 Hz even when a brief 0-10 ms onset click masks attack-burst checks.
+    def a_weighted_median_hz(x: np.ndarray, anchor: int, fs: int) -> float | None:
+        i0 = anchor + int(0.010 * fs)
+        i1 = min(len(x), anchor + int(0.120 * fs))
+        if i1 - i0 < int(0.040 * fs):
+            return None
+        seg = x[i0:i1] * np.hanning(i1 - i0)
+        spec = np.abs(np.fft.rfft(seg)) ** 2
+        freqs = np.fft.rfftfreq(len(seg), 1.0 / fs)
+        m = (freqs >= 300.0) & (freqs <= min(18000.0, 0.45 * fs))
+        if not np.any(m):
+            return None
+        f = freqs[m]
+        p = spec[m]
+        f2 = f * f
+        ra_num = (12194.0 ** 2) * (f2 ** 2)
+        ra_den = (f2 + 20.6 ** 2) * np.sqrt((f2 + 107.7 ** 2) * (f2 + 737.9 ** 2)) * (f2 + 12194.0 ** 2)
+        aw = (ra_num / (ra_den + 1e-30)) ** 2
+        w = p * aw
+        total = float(np.sum(w))
+        if total <= 1e-24:
+            return None
+        cdf = np.cumsum(w) / total
+        idx = int(np.searchsorted(cdf, 0.5))
+        return float(f[min(idx, len(f) - 1)])
+
+    a_median_info: dict[str, float | None] = {"ref_hz": None, "cand_hz": None, "diff_oct": None}
+    am_r = a_weighted_median_hz(xr, ar, fsr)
+    am_c = a_weighted_median_hz(xc_m, ac, fsc)
+    if am_r is not None and am_c is not None and am_r > 0.0 and am_c > 0.0:
+        am_oct = float(math.log2(am_c / am_r))
+        a_median_info = {"ref_hz": round(am_r, 1), "cand_hz": round(am_c, 1), "diff_oct": round(am_oct, 3)}
+        if not take_cut and am_r >= 900.0 and am_oct <= -0.45:
+            sev = "BLOCK" if am_oct <= -0.75 else "WARN"
+            add(
+                "LOW_METALLIC_CENTROID",
+                sev,
+                f"A-weighted resonance (10-120 ms, 300-18k Hz) sits too low: {am_c:.0f} Hz vs take {am_r:.0f} Hz ({am_oct:+.2f} oct)",
+                diff_db=round(am_oct * 12.0, 1),
+                t0=0.010,
+                t1=0.120,
+                f_lo=300.0,
+                f_hi=8000.0,
+            )
+
     # --- Both-ways Extra / Missing Tonal Lines (attack AND ring, pluck-notch aware) ---
     extra_attack = find_extra_lines(xr, ar, fsr, xc_m, ac, fsc, 0.01, 0.20, 200.0, 8000.0, f0_use, B_r_use, B_c_use)
     extra_ring = find_extra_lines(xr, ar, fsr, xc_m, ac, fsc, 0.20, min(1.20, dur_r - 0.02, dur_c - 0.02), 40.0, 8000.0, f0_use, B_r_use, B_c_use)
@@ -1658,6 +1763,8 @@ def audit_pair(
         "pitch": pitch_info,
         "nasal": nasal_info,
         "buzz": buzz_info,
+        "pulsed_buzz": pulsed_buzz_info,
+        "a_median": a_median_info,
         "brightness_db": {"ref": round(br_r, 2) if br_r is not None else None,
                           "cand": round(br_c, 2) if br_c is not None else None},
         "bass_hollow_db": bass_hollow_info,
@@ -2535,6 +2642,10 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict], scope: str | None 
                 v = t.get("bass_hollow_db", {}).get("diff_db")
             elif kind == "double_attack":
                 v = t.get("double_attack", {}).get("diff_db")
+            elif kind == "pulsed_buzz":
+                v = t.get("pulsed_buzz", {}).get("diff")
+            elif kind == "a_median":
+                v = t.get("a_median", {}).get("diff_oct")
             elif kind == "decay_window":
                 lo, hi = float(params.get("lo", 60.0)), float(params.get("hi", 600.0))
                 t0, t1 = float(params["t0"]), float(params["t1"])
@@ -2997,6 +3108,8 @@ def main(argv: list[str] | None = None) -> int:
         # Delegate to test_audit.py beside this script
         r = subprocess.run([sys.executable, "-m", "unittest", "test_audit"], cwd=Path(__file__).resolve().parent)
         return r.returncode
+
+    guard_heavy("audit", max_gib=8, allow_reexec=(argv is None))
 
     if args.takes:
         if len(args.positional) != 3:

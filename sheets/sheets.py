@@ -55,8 +55,15 @@ import json
 import sys
 from pathlib import Path
 
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+_MXM_TOOLS = Path(__file__).resolve().parent.parent
+if str(_MXM_TOOLS) not in sys.path:
+    sys.path.insert(0, str(_MXM_TOOLS))
+from mem_guard import guard_env, guard_heavy  # noqa: E402
+
+guard_env()
+
+import numpy as np  # noqa: E402
+from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 
 W, H = 1560, 736
 LEFT, TOP, BOTTOM, GAP = 64, 52, 22, 4
@@ -798,6 +805,7 @@ def run_zoom(args):
 
 
 def main(argv=None):
+    guard_heavy("sheets", max_gib=8, allow_reexec=(argv is None))
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("set", help="contact sheets of a set of sounds")

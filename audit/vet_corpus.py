@@ -27,7 +27,14 @@ import math
 import sys
 from pathlib import Path
 
-import numpy as np
+_MXM_TOOLS = Path(__file__).resolve().parent.parent
+if str(_MXM_TOOLS) not in sys.path:
+    sys.path.insert(0, str(_MXM_TOOLS))
+from mem_guard import guard_env, guard_heavy  # noqa: E402
+
+guard_env()
+
+import numpy as np  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audit  # noqa: E402
@@ -587,6 +594,7 @@ def run_vet(
 
 
 def main(argv: list[str] | None = None) -> int:
+    guard_heavy("vet_corpus", max_gib=8, allow_reexec=(argv is None))
     ap = argparse.ArgumentParser(description="Vet a human-recorded corpus: flag cut/outlier takes, extract smooth law curves & medoid A/B picks")
     ap.add_argument("corpus", type=Path, help="Directory of WAVs or TSV manifest")
     ap.add_argument("out_dir", type=Path, help="Output directory")

@@ -29,7 +29,14 @@ import math
 import sys
 from pathlib import Path
 
-import numpy as np
+_MXM_TOOLS = Path(__file__).resolve().parent.parent
+if str(_MXM_TOOLS) not in sys.path:
+    sys.path.insert(0, str(_MXM_TOOLS))
+from mem_guard import guard_env  # noqa: E402
+
+guard_env()
+
+import numpy as np  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))

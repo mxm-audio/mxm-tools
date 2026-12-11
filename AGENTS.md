@@ -119,7 +119,9 @@ technique or paper it comes from.
 # Ownership
 
 Root owns `Cargo.toml`, `Cargo.lock`, `LICENSE`, `NOTICE.md`, `TRADEMARKS.md`, `README.md`,
-`CONTRIBUTING.md`, `.cargo/`, `.github/` and `xtask/`.
+`CONTRIBUTING.md`, `.cargo/`, `.github/`, `xtask/`, `mem_guard.py` (process-level memory, BLAS-thread
+and single-heavy-job `flock`/`heavy.slice` guard imported before NumPy by `page/`, `sheets/`, and
+`audit/` scripts), and `test_mem_guard.py`.
 Each folder with an `AGENTS.md` owns its contents; the index is below.
 
 **Dependencies follow each repository's `main`, and `Cargo.lock` pins the exact commit.** The kit comes from mxm-kit's
@@ -174,7 +176,7 @@ cargo test
 CI runs the same on Windows, macOS and Linux, only when started by hand
 (the owner, 2026-10-06). Before a push, run them on Windows; Linux and macOS are checked later,
 together. The listener's `release gate` suites run by hand: `crates/mxm-listening/AGENTS.md`. The
-Python tools' tests: `python3 -m unittest test_sheets` in `sheets/`, `python3 -m unittest discover -s audit`, and `python3 -m unittest discover -s page`.
+Python tools' tests: `python3 -m unittest test_mem_guard`, `python3 -m unittest test_sheets` in `sheets/`, `python3 -m unittest discover -s audit`, and `python3 -m unittest discover -s page`.
 
 # Child DOX Index
 

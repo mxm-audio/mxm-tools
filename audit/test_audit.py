@@ -944,6 +944,73 @@ class AuditTests(unittest.TestCase):
         da_ok = [f for f in res_ok["findings"] if f["code"] == "DOUBLE_ATTACK"]
         self.assertFalse(da_ok, res_ok["findings"])
 
+    def test_pulsed_hf_buzz_catches_f0_rate_hf_pulse_train(self):
+        """PULSED_HF_BUZZ must BLOCK a periodic f0-rate 2-10 kHz buzz riding on each cycle in
+        15-150 ms (phase-locked waveguide corner / sawtooth buzz) and pass a dispersed ring."""
+        fs = 48000
+        lead_s = 0.05
+        f0 = 130.81
+        n = int(1.0 * fs)
+        t = np.arange(n, dtype=np.float64) / fs
+        dt = np.maximum(0.0, t - lead_s)
+        gate = (t >= lead_s).astype(np.float64)
+        # Clean reference: fundamental + dispersed steady HF shimmer
+        rng = np.random.default_rng(21)
+        base = gate * (np.sin(2.0 * np.pi * f0 * dt) * np.exp(-dt / 0.8)
+                       + 0.4 * np.sin(2.0 * np.pi * 2.0 * f0 * dt) * np.exp(-dt / 0.6))
+        shimmer = audit.bandpass_fft(rng.standard_normal(n), fs, 2500.0, 8000.0)
+        shimmer *= gate * np.exp(-dt / 0.12)
+        shimmer *= 0.10 / (np.max(np.abs(shimmer)) + 1e-12)
+        ref = base + shimmer
+
+        # Buzzing candidate: same HF level, but gated into sharp pulses once every 1/f0 period!
+        phase = (f0 * dt) % 1.0
+        pulse_gate = np.exp(-((phase - 0.15) / 0.08) ** 2)
+        buzz = audit.bandpass_fft(rng.standard_normal(n), fs, 2500.0, 8000.0) * pulse_gate
+        buzz *= gate * np.exp(-dt / 0.12)
+        buzz *= 0.18 / (np.max(np.abs(buzz)) + 1e-12)
+        cand = base + buzz
+
+        res_bad = self._pair(ref, cand, f0=f0, row="ff", col="C3")
+        pb_bad = [f for f in res_bad["findings"] if f["code"] == "PULSED_HF_BUZZ"]
+        self.assertTrue(pb_bad and pb_bad[0]["severity"] == "BLOCK", res_bad["findings"])
+
+        res_ok = self._pair(ref, ref.copy(), f0=f0, row="ff", col="C3")
+        pb_ok = [f for f in res_ok["findings"] if f["code"] == "PULSED_HF_BUZZ"]
+        self.assertFalse(pb_ok, res_ok["findings"])
+
+    def test_low_metallic_centroid_catches_woody_non_metallic_steel_string(self):
+        """LOW_METALLIC_CENTROID must BLOCK when 10-120 ms A-weighted energy sits an octave
+        below a bright metallic reference (e.g. 700 Hz woody vs 1600 Hz steel) even with a crisp onset."""
+        fs = 48000
+        lead_s = 0.05
+        f0 = 93.0
+        n = int(1.0 * fs)
+        t = np.arange(n, dtype=np.float64) / fs
+        dt = np.maximum(0.0, t - lead_s)
+        gate = (t >= lead_s).astype(np.float64)
+
+        def build(hi_gain: float) -> np.ndarray:
+            sig = gate * (
+                1.0 * np.sin(2.0 * np.pi * f0 * dt) * np.exp(-dt / 1.2)
+                + 0.7 * np.sin(2.0 * np.pi * 2 * f0 * dt) * np.exp(-dt / 0.9)
+                + 0.5 * np.sin(2.0 * np.pi * 6 * f0 * dt) * np.exp(-dt / 0.4)
+            )
+            for k in (16, 19, 23, 28, 35, 42):
+                sig += gate * hi_gain * np.sin(2.0 * np.pi * k * f0 * dt) * np.exp(-dt / 0.25)
+            return sig
+
+        ref = build(0.30)
+        dull = build(0.03)
+        res_bad = self._pair(ref, dull, f0=f0, row="ff", col="Gb2")
+        mc_bad = [f for f in res_bad["findings"] if f["code"] == "LOW_METALLIC_CENTROID"]
+        self.assertTrue(mc_bad and mc_bad[0]["severity"] == "BLOCK", res_bad["findings"])
+        self.assertLess(res_bad["a_median"]["diff_oct"], -0.75, res_bad["a_median"])
+
+        res_ok = self._pair(ref, ref.copy(), f0=f0, row="ff", col="Gb2")
+        mc_ok = [f for f in res_ok["findings"] if f["code"] == "LOW_METALLIC_CENTROID"]
+        self.assertFalse(mc_ok, res_ok["findings"])
+
 
 if __name__ == "__main__":
     unittest.main()

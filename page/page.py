@@ -18,17 +18,24 @@ Usage:
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import shutil
 import sys
 from pathlib import Path
 
-import numpy as np
-from PIL import Image, ImageDraw
-
 HERE = Path(__file__).resolve().parent
 MXM_TOOLS = HERE.parent
+if str(MXM_TOOLS) not in sys.path:
+    sys.path.insert(0, str(MXM_TOOLS))
+from mem_guard import guard_env, guard_heavy  # noqa: E402
+
+guard_env()
+
+import numpy as np  # noqa: E402
+from PIL import Image, ImageDraw  # noqa: E402
+
 sys.path.insert(0, str(MXM_TOOLS / "audit"))
 from audit import read_wav, strip_sub_audio, a_weighted, find_anchor  # noqa: E402
 
@@ -182,6 +189,7 @@ def parse_args(argv: list[str]):
 
 
 def main(argv: list[str] | None = None):
+    guard_heavy("page", max_gib=8, allow_reexec=(argv is None))
     manifest, root, runs, allow_faults, out_override = parse_args(sys.argv[1:] if argv is None else argv)
 
     # --- Hard Pre-Page Audit Gate ---
@@ -300,6 +308,7 @@ def main(argv: list[str] | None = None):
                     fonts,
                 )
         takes.append(entry)
+        gc.collect()
         print("page:", name)
 
     (out / "index.html").write_text((HERE / "page.html").read_text(encoding="utf-8"), encoding="utf-8")
