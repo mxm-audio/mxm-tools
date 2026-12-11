@@ -4,7 +4,7 @@ The detail behind this folder's AGENTS.md: history, measurements, rationale and 
 
 **References.** `plans/plan-mxm-room-ir.md` (its revisions and §4.5) was the monorepo's plan;
 *root* below means the monorepo's root `AGENTS.md` (*Don't open existing implementations*,
-the crate rules), which now lives only in the private archive (`archive/01-mxm-collection/`).
+the crate rules).
 *Since the split (2026-10-06):* the rules it held are public: *Don't open existing
 implementations* and *Don't pre-generalise* in mxm-kit's
 [`docs/collection-rules.md`](https://github.com/mxm-audio/mxm-kit/blob/main/docs/collection-rules.md),

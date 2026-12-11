@@ -195,7 +195,7 @@ cargo run -p mxm-listening --release --bin listen -- respond target/stim/sweep.s
 in the merge gate — `sweep`, `note`, `respond`, `compare`, `voice`, `describe`, `parts_l1`,
 `glossary`, `resynth`, `perception` (the owner, 2026-10-05) — are ignored with the reason
 `release gate`, so a merge runs only the listener's quick tests. `scripts/merge_gate.py --full` (the
-monorepo's, now in the private archive) ran them. Since the split there is no merge gate: a plain
+monorepo's) ran them. Since the split there is no merge gate: a plain
 `cargo test` runs the quick tests, and these run by hand before a release or while changing what
 they cover:
 

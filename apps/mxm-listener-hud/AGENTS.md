@@ -8,8 +8,7 @@ Parent: [`../../AGENTS.md`](../../AGENTS.md)
 dropped on it is read by the listener and shown as a HUD — the pitch at the centre under a
 crosshair, the parts of the sound orbiting it as glyphs, the sound through time along the bottom —
 with every reading one wheel-scroll away, and the sound and its rebuilt parts to hear, a playhead
-following. The plan is `plans/plan-mxm-listener-hud.md` (in the private archive); its phases name
-what is built.
+following. Its plan's phases name what is built.
 
 The owner's rulings (2026-09-28):
 
@@ -18,7 +17,7 @@ The owner's rulings (2026-09-28):
   standardisation preference govern plugin editors and the player; this app is the owner-named
   exception and takes nothing from mxm-kit's `crates/ui`.
 - **Unshipped, and the decision deferred.** *"If the interface is useful, it might be shipped. Defer
-  that decision."* It is a bench, like `apps/mxm-layout-lab` (in the private archive): a workspace
+  that decision."* It is a bench, like the layout lab: a workspace
   member, not a default member, with no bundle. Since the split this workspace has no
   `default-members`, so a plain `cargo build` builds it too.
 

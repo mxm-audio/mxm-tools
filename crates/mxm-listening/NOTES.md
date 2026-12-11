@@ -3,10 +3,9 @@
 The detail behind this folder's AGENTS.md: history, measurements, rationale and worked examples. AGENTS.md is the contract; this file is the reference it links to.
 
 **References.** `plans/plan-mxm-listening.md`, `plans/plan-mxm-listener-hud.md` and
-`scripts/merge_gate.py` are paths in the monorepo this crate came from; they now live only in the
-private archive (`archive/01-mxm-collection/`), not in this repository. `docs/drum-model-fitting.md`
-(the guide) and `crates/mxm-drum-machine-dsp/tools/ab_metrics.py` were monorepo paths too and are
-now public in the mxm-drum-machine repository:
+`scripts/merge_gate.py` are paths in the monorepo this crate came from, not in this repository.
+`docs/drum-model-fitting.md` (the guide) and `crates/mxm-drum-machine-dsp/tools/ab_metrics.py` were
+monorepo paths too and are now public in the mxm-drum-machine repository:
 [`docs/drum-model-fitting.md`](https://github.com/mxm-audio/mxm-drum-machine/blob/main/docs/drum-model-fitting.md)
 and
 [`crates/mxm-drum-machine-dsp/tools/ab_metrics.py`](https://github.com/mxm-audio/mxm-drum-machine/blob/main/crates/mxm-drum-machine-dsp/tools/ab_metrics.py).
@@ -18,8 +17,8 @@ MXM's private research repository.
 It exists because the owner hears a difference between a render and a recording at once and the
 agents that tune the collection cannot listen: fine-tuning had become the owner describing sounds
 ("washy", "rings a little long", "higher pitched") and an agent hunting for the measurement behind
-each phrase. The product plan is `plans/plan-mxm-listening.md` (in the private archive);
-its order is the owner's: **percussion first, other physically modelled sounds second**, then synth
+each phrase. The product plan's order is the owner's: **percussion first, other physically modelled
+sounds second**, then synth
 voices and effects, which the owner called for with "finish the listener" (the plan's revision 29).
 
 **Status: finished** (the plan's revision 36), built slice by slice. **L2:** preparation, the numerics, the percussive family; `describe` for a hit's attack,
