@@ -27,6 +27,8 @@ one listening bench, one hard pre-page audit gate, and one quick fault-tagging w
 - **Hard pre-page gate**: when `<root>/<newest_run>/audit.json` has `verdict == "BLOCK"`, `page.py`
   refuses to publish (exits 2) unless `--allow-faults "<reason>"` is given, in which case the
   reason and known faults are shown in a banner at the top of `page.html`.
+- **The sounds carry their own names**: where the take is not a recording (a full note beside its loop),
+  `names` in `page-data.js` says what each is (`take` and each run); the default is "Recording".
 - **Backwards compatibility**: `instruments/mxm-twf-synth/tools/page.py` forwards here so all
   existing scripts keep working unchanged.
 

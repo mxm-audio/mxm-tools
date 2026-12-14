@@ -158,7 +158,7 @@ kbd { font: 600 0.85em/1 var(--font-data); border: 1px solid var(--rule); border
   </div>
 
   <div class="keys">
-    <span><kbd>Space</kbd> stop</span><span><kbd>X</kbd> recording ↔ model</span>
+    <span><kbd>Space</kbd> stop</span><span><kbd>X</kbd> <span id="swapkey"></span></span>
     <span id="numkeys"></span><span><kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> take</span>
     <span><kbd>R</kbd> repeat</span><span><kbd>V</kbd> next picture</span>
   </div>
@@ -180,7 +180,7 @@ kbd { font: 600 0.85em/1 var(--font-data); border: 1px solid var(--rule); border
 <script>
 const RUNS = DATA.runs, NOW = RUNS[0], WAS = RUNS[RUNS.length - 1], MANY = RUNS.length > 1;
 const NAMES = DATA.names || {}, runName = r => NAMES[r] || r;
-const SOURCES = [["take", "Recording"], ...RUNS.map(r => [r, NAMES[r] || (MANY ? "Model " + r : "Model")])];
+const SOURCES = [["take", NAMES.take || "Recording"], ...RUNS.map(r => [r, NAMES[r] || (MANY ? "Model " + r : "Model")])];
 const COUNTED = DATA.takes.some(t => RUNS.some(r => t.runs[r] && t.runs[r].five != null));
 const HAS_AUDIT = DATA.takes.some(t => RUNS.some(r => t.runs[r] && t.runs[r].audit));
 
@@ -312,7 +312,7 @@ function noteMissing() {
   const st = el("status");
   if (state.take && !state.players[state.source]) {
     const name = SOURCES.find(x => x[0] === state.source)[1];
-    st.textContent = `${state.take.note} ${state.take.strength} has no ${name}: silent. Press 1 for the recording.`;
+    st.textContent = `${state.take.note} ${state.take.strength} has no ${name}: silent. Press 1 for the ${SOURCES[0][1].toLowerCase()}.`;
   } else st.textContent = "";
 }
 
@@ -477,6 +477,7 @@ el("repeat").onclick = () => { state.repeat = !state.repeat; el("repeat").setAtt
 el("bar").addEventListener("pointerdown", seek);
 buildTagger();
 buildGrid();
+el("swapkey").textContent = `${SOURCES[0][1].toLowerCase()} ↔ ${MANY ? "model" : SOURCES[1][1].toLowerCase()}`;
 el("numkeys").innerHTML = SOURCES.map((s, i) => `<kbd>${i + 1}</kbd>`).join("") + " " +
   SOURCES.map(s => s[1].replace("Model ", "")).join(", ").toLowerCase();
 select(DATA.takes[0].name);
