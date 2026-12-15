@@ -23,10 +23,15 @@ one listening bench, one hard pre-page audit gate, and one quick fault-tagging w
 - **Playback contract** (the owner, 2026-11-13 & 2026-11-20): pressing a take or a sound plays
   that sound alone from its start (no Play button); every take and model is cropped and plot-aligned
   on `audit.find_anchor` (`LEAD_S` pre-roll, ignoring pre-pluck rustles that trip 1%-of-peak) and
-  matched to one A-weighted loudness over `[anchor, anchor + 1 s]` with sub-20 Hz stripped.
+  matched to one A-weighted loudness over `[anchor, anchor + 1 s]` with sub-20 Hz stripped. A take of several
+  notes (a scale) is built with `--whole`, matched over all of it: else its first note alone sets every note's level.
+- **A two-channel take or render plays as a pair** (two microphones): one onset, one gain and one
+  loudness, the mean of the sides' powers, for both sides; the pictures draw their mix (`picture_input`: ab_plot's own
+  reader takes a pair for one channel, an octave low), and its badge is the worse of its sides' audits.
 - **Hard pre-page gate**: when `<root>/<newest_run>/audit.json` has `verdict == "BLOCK"`, `page.py`
   refuses to publish (exits 2) unless `--allow-faults "<reason>"` is given, in which case the
-  reason and known faults are shown in a banner at the top of `page.html`.
+  reason and known faults are shown in a banner at the top of `page.html`. An audit judged per key against a second real
+  instrument (`audit.py --yard`) gates by the keys the page plays (`judged_here`): a key that blocks can stay off the page.
 - **The sounds carry their own names**: where the take is not a recording (a full note beside its loop),
   `names` in `page-data.js` says what each is (`take` and each run); the default is "Recording".
 - **Backwards compatibility**: `instruments/mxm-twf-synth/tools/page.py` forwards here so all

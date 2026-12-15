@@ -1011,6 +1011,43 @@ class AuditTests(unittest.TestCase):
         mc_ok = [f for f in res_ok["findings"] if f["code"] == "LOW_METALLIC_CENTROID"]
         self.assertFalse(mc_ok, res_ok["findings"])
 
+    def test_yard_judges_each_key_against_a_second_real_instrument(self):
+        """--yard: a likeness the other real instrument shares passes, one past it blocks its key, a recording's
+        tone curve is taken out, and a fault of the candidate's own still blocks its take."""
+
+        def take(col, row, reg, cells=None, findings=()):
+            curve = 8.0 if row.startswith("B") else 0.0  # recording B's room and microphones
+            bt = {p[0]: {b[0]: curve for b in audit.BANDS} for p in audit.PHASES}
+            for (ph, b), v in (cells or {}).items():
+                bt[ph][b] = v + curve
+            return {"col": col, "row": row, "label": f"{col} {row}", "register": reg, "band_time": bt,
+                    "findings": list(findings), "verdict": "BLOCK" if findings else "PASS"}
+
+        rows = ("A soft", "B soft", "A loud", "B loud")
+        model, yard = [], []
+        for row in rows:
+            mine = [{"code": "WRONG_DECAY", "severity": "BLOCK", "msg": "", "band": "mid", "diff_db": 15.0}]
+            if row == "A loud":
+                mine.append({"code": "CLIPPING", "severity": "BLOCK", "msg": "", "n_clip": 40})
+            model.append(take("C3", row, "low", {("ring", "sub_body"): 14.0}, mine))
+            yard.append(take("C3", row, "low", {("ring", "sub_body"): 13.0},
+                             [{"code": "WRONG_DECAY", "severity": "BLOCK", "msg": "", "band": "mid", "diff_db": 14.0}]))
+            model.append(take("C4", row, "mid", {("tail", "warmth"): 16.0}))
+            yard.append(take("C4", row, "mid", {("tail", "warmth"): 1.0}))
+
+        meta, found = audit.judge_by_yard(model, {"title": "yard", "takes": yard})
+        self.assertEqual(meta["keys"], {"C3": "PASS", "C4": "BLOCK"}, found)
+        c4 = [f for f in found if f.get("key") == "C4"]
+        self.assertEqual([(f["code"], f["band"], f["phase"], f["severity"]) for f in c4], [("BAND_BALANCE", "warmth", "tail", "BLOCK")])
+        self.assertEqual(meta["curves"]["B warmth"], 8.0)
+        verdicts = {t["label"]: t["verdict"] for t in model}
+        self.assertEqual(verdicts["C3 A loud"], "BLOCK")  # its own clipping
+        self.assertEqual(verdicts["C3 A soft"], "PASS")
+        self.assertEqual(verdicts["C4 B soft"], "BLOCK")
+        self.assertEqual({t["verdict_per_take"] for t in model if t["col"] == "C3"}, {"BLOCK"})
+        with self.assertRaises(SystemExit):
+            audit.judge_by_yard(model, {"title": "yard", "takes": yard[:-1]})
+
 
 if __name__ == "__main__":
     unittest.main()

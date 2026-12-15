@@ -33,6 +33,8 @@ Options:
   --law-semitones <F>         Half-width in semitones for --law grouping (default 3.5)
   --law-corpus <path_or_glob> Optional extra reference WAVs/manifest for --law (cached in --law-cache)
   --law-cache <json_path>     Cache path for --law-corpus features
+  --yard <dir_or_audit.json>  The same sheets audited with a second real instrument as the candidate: judge
+                              per key against it (judge_by_yard; the owner, 2026-12-15)
   --zooms [N]                 Auto-zoom top N faults via sheets.py (default 3 when passed)
   --title <text>              Title for audit.md
   --no-fail                   Always exit 0 even when BLOCK faults exist (default exits 2 on BLOCK)
@@ -145,8 +147,10 @@ DYNAMICS_ORDER = [
 # WAV I/O & signal utilities (sample-rate independent)
 # -------------------------------------------------------------------------------------------------
 
-def read_wav(path: str | Path) -> tuple[np.ndarray, int]:
-    """Read PCM (16/24/32-bit), float (32/64-bit), or WAVE_FORMAT_EXTENSIBLE WAV -> (mono f64, fs)."""
+def read_wav(path: str | Path, mix: bool = True) -> tuple[np.ndarray, int]:
+    """Read PCM (16/24/32-bit), float (32/64-bit), or WAVE_FORMAT_EXTENSIBLE WAV -> (mono f64, fs).
+
+    `mix=False` keeps the channels apart: (frames, channels)."""
     data = Path(path).read_bytes()
     if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
         raise ValueError(f"{path}: not a WAV file")
@@ -185,7 +189,9 @@ def read_wav(path: str | Path) -> tuple[np.ndarray, int]:
         x = np.frombuffer(raw, dtype="<i4").astype(np.float64) / 2147483648.0
     else:
         raise ValueError(f"{path}: unsupported WAV tag={tag} bits={bits}")
-    if channels > 1:
+    if not mix:
+        x = x.reshape(-1, channels)
+    elif channels > 1:
         x = x.reshape(-1, channels).mean(axis=1)
     return x, rate
 
@@ -2709,6 +2715,162 @@ def evaluate_owner_notes(notes_path: Path, takes: list[dict], scope: str | None 
 # Manifest loading, zooms, reporting
 # -------------------------------------------------------------------------------------------------
 
+# -------------------------------------------------------------------------------------------------
+# --yard: judged per key against a second real instrument (the owner, 2026-12-15)
+# -------------------------------------------------------------------------------------------------
+
+# A likeness detector's (warn, block), in the units its findings record: each detector's own per-take thresholds.
+YARD_LIMITS = {
+    "ATTACK_PUNCH": (PUNCH_WARN_DB, PUNCH_BLOCK_DB),
+    "HF_BURST": (ATTACK_BURST_WARN_DB, ATTACK_BURST_BLOCK_DB),
+    "LATE_HF_ATTACK": (LATE_HF_WARN_MS, LATE_HF_BLOCK_MS),
+    "UNWANTED_BUZZ": (BUZZ_WARN_DB, BUZZ_BLOCK_DB),
+    "STERILE_ATTACK": (-STERILE_WARN_DB, math.inf),
+    "PULSED_HF_BUZZ": (4.0, 6.0),          # its diff_db is 20 x the pulse index: 0.20 and 0.30
+    "NASAL_SITAR": (NASAL_WARN_DB, NASAL_BLOCK_DB),
+    "LOW_METALLIC_CENTROID": (5.4, 9.0),   # its diff_db is 12 x octaves: 0.45 and 0.75
+    "EXTRA_RESONANCE": (EXTRA_LINE_DIFF_WARN_DB, EXTRA_LINE_DIFF_BLOCK_DB),
+    "MISSING_LINE": (EXTRA_LINE_DIFF_WARN_DB, EXTRA_LINE_DIFF_BLOCK_DB),
+    "SWELL_CHIUV": (SWELL_WARN_DB, SWELL_BLOCK_DB),
+    "EARLY_DECAY": (EARLY_DROP_WARN_DB, EARLY_DROP_BLOCK_DB),
+    "WRONG_DECAY": (RING_DECAY_WARN_DB, RING_DECAY_BLOCK_DB),
+    "SECONDARY_DECAY": (8.0, 14.0),
+    "BASS_HOLLOW": (6.0, 10.0),
+    "TONE_BRIGHTNESS": (BRIGHT_TAKE_WARN_DB, BRIGHT_TAKE_BLOCK_DB),
+}
+# Set-level findings that sum up the same likeness per register: judged again, per key and per register, with --yard.
+YARD_SET_LIKENESS = {"REGISTER_BREAKDOWN", "BASS_HOLLOW", "TONE_BRIGHTNESS"}
+SEV_RANK = {"PASS": 0, "WARN": 1, "BLOCK": 2}
+
+
+def _grade(past: float, warn: float, block: float) -> str | None:
+    return "BLOCK" if past >= block else ("WARN" if past >= warn else None)
+
+
+def _size(f: dict) -> float | None:
+    v = f.get("diff_db", f.get("diff_ms"))
+    return abs(float(v)) if v is not None else None
+
+
+def load_yard(path: Path) -> dict:
+    p = path / "audit.json" if path.is_dir() else path
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def judge_by_yard(takes: list[dict], yard: dict) -> tuple[dict, list[dict]]:
+    """The candidate judged per key (sheet column) against a second real instrument: `yard` is the audit of the
+    same sheets with that instrument's recording as the candidate, so it holds how far two real instruments
+    differ on each take. One tone curve per recording (the row's first word: its room and microphones), the
+    median of each band over all its takes and phases, is taken out of both band maps. Then, per key, a band
+    cell or a likeness detector is the mean over the key's takes of how far it is from the takes (a take
+    without that finding counting 0), less the same for the yard, and graded by the detector's own per-take
+    thresholds; per register, the band cells likewise by the register thresholds. A finding of the
+    candidate's own (a code outside YARD_LIMITS: clipping, a click, wrong pitch and the like) still blocks
+    its take as without --yard. Each take's verdict becomes the worse of its own findings and its key's."""
+    ytakes = {(t["col"], t["row"]): t for t in yard.get("takes", [])}
+    missing = [t["label"] for t in takes if (t["col"], t["row"]) not in ytakes]
+    if missing:
+        raise SystemExit(f"audit: --yard lacks {len(missing)} take(s), e.g. {missing[0]}")
+    pair = [(t, ytakes[(t["col"], t["row"])]) for t in takes]
+
+    def group(t: dict) -> str:
+        return t["row"].split()[0] if t["row"].split() else ""
+
+    def curves(side: list[dict]) -> dict[tuple[str, str], float]:
+        raw: dict[tuple[str, str], list[float]] = {}
+        for t in side:
+            for bands in t["band_time"].values():
+                for b, v in bands.items():
+                    if v is not None and b != "air" and math.isfinite(v):
+                        raw.setdefault((group(t), b), []).append(v)
+        return {k: float(np.median(v)) for k, v in raw.items()}
+
+    mc, yc = curves([m for m, _ in pair]), curves([y for _, y in pair])
+
+    def cell(t: dict, curve: dict, pkey: str, bkey: str) -> float | None:
+        v = t["band_time"].get(pkey, {}).get(bkey)
+        return None if v is None or not math.isfinite(v) else v - curve.get((group(t), bkey), 0.0)
+
+    found: list[dict] = []
+    key_verdict: dict[str, str] = {}
+    for key in dict.fromkeys(t["col"] for t in takes):
+        here = [(m, y) for m, y in pair if m["col"] == key]
+        mine: list[dict] = []
+        for pkey, plabel, t0, t1 in PHASES:
+            for bkey, blabel, flo, fhi in BANDS:
+                if bkey == "air":
+                    continue
+                both = [(cell(m, mc, pkey, bkey), cell(y, yc, pkey, bkey)) for m, y in here]
+                both = [(abs(a), abs(b)) for a, b in both if a is not None and b is not None]
+                if not both or len(both) * 2 < len(here):
+                    continue
+                m_, y_ = float(np.mean([a for a, _ in both])), float(np.mean([b for _, b in both]))
+                sev = _grade(m_ - y_, BAND_WARN_DB, BAND_BLOCK_DB)
+                if sev:
+                    mine.append({
+                        "code": "BAND_BALANCE", "severity": sev, "key": key, "band": bkey, "phase": pkey,
+                        "msg": f"{key}: {blabel} in {plabel} {m_:.1f} dB from the takes, the other instrument {y_:.1f} ({m_ - y_:+.1f}; per key, tone curves out)",
+                        "diff_db": round(m_ - y_, 1), "t0": t0, "t1": t1, "f_lo": flo, "f_hi": fhi,
+                    })
+        slots: dict[tuple, dict] = {}
+        for i, (m, y) in enumerate(here):
+            for side, t in (("mine", m), ("yard", y)):
+                for f in t["findings"]:
+                    size = _size(f)
+                    if f["code"] not in YARD_LIMITS or size is None:
+                        continue
+                    s = slots.setdefault((f["code"], f.get("band"), f.get("phase"), f.get("window")),
+                                         {"mine": [0.0] * len(here), "yard": [0.0] * len(here), "f": f})
+                    s[side][i] = max(s[side][i], size)
+        for (code, band, phase, window), s in slots.items():
+            m_, y_ = float(np.mean(s["mine"])), float(np.mean(s["yard"]))
+            sev = _grade(m_ - y_, *YARD_LIMITS[code])
+            if sev:
+                where = " ".join(str(x) for x in (band, phase, window) if x)
+                mine.append({
+                    "code": code, "severity": sev, "key": key,
+                    "msg": f"{key}: {code}{' ' + where if where else ''} {m_:.1f} from the takes on average, the other instrument {y_:.1f} ({m_ - y_:+.1f}; per key)",
+                    "diff_db": round(m_ - y_, 1),
+                    **{k: s["f"][k] for k in ("band", "phase", "t0", "t1", "f_lo", "f_hi") if k in s["f"]},
+                })
+        key_verdict[key] = max((f["severity"] for f in mine), key=SEV_RANK.get, default="PASS")
+        found += sorted(mine, key=lambda f: (-SEV_RANK[f["severity"]], -f["diff_db"]))
+
+    for reg in dict.fromkeys(t["register"] for t in takes):
+        here = [(m, y) for m, y in pair if m["register"] == reg]
+        for pkey, plabel, t0, t1 in PHASES:
+            for bkey, blabel, flo, fhi in BANDS:
+                if bkey == "air":
+                    continue
+                both = [(cell(m, mc, pkey, bkey), cell(y, yc, pkey, bkey)) for m, y in here]
+                both = [(abs(a), abs(b)) for a, b in both if a is not None and b is not None]
+                if len(both) < 2 or len(both) * 2 < len(here):
+                    continue
+                # Unsigned, as per key: the yard judges each instrument as the other, so its signs cancel.
+                m_, y_ = float(np.mean([a for a, _ in both])), float(np.mean([b for _, b in both]))
+                sev = _grade(m_ - y_, REG_BAND_WARN_DB, REG_BAND_BLOCK_DB)
+                if sev:
+                    found.append({
+                        "code": "REGISTER_BREAKDOWN", "severity": sev, "register": reg, "band": bkey, "phase": pkey,
+                        "msg": f"[{reg}] {blabel} in {plabel} {m_:.1f} dB from the takes, the other instrument {y_:.1f} ({m_ - y_:+.1f}; tone curves out)",
+                        "diff_db": round(m_ - y_, 1),
+                        "keys": sorted({m["col"] for m, _ in here}),
+                    })
+
+    for t in takes:
+        own = [f for f in t["findings"] if f["code"] not in YARD_LIMITS and f["code"] != "BAND_BALANCE"]
+        t["verdict_per_take"] = t["verdict"]
+        t["verdict"] = max([f["severity"] for f in own] + [key_verdict[t["col"]]], key=SEV_RANK.get)
+    meta = {
+        "enabled": True,
+        "title": yard.get("title", ""),
+        "keys": key_verdict,
+        "curves": {f"{g} {b}": round(v, 1) for (g, b), v in sorted(mc.items())},
+        "yard_curves": {f"{g} {b}": round(v, 1) for (g, b), v in sorted(yc.items())},
+    }
+    return meta, found
+
+
 def load_sheets_manifest(path: Path) -> list[dict]:
     with open(path, encoding="utf-8", newline="") as f:
         rows = [r for r in csv.DictReader(f, delimiter="\t") if any((v or "").strip() for v in r.values())]
@@ -2868,6 +3030,13 @@ def render_markdown(report: dict, base_diff: list[str]) -> str:
     ]
     if s_parts:
         lines.append("**Progress MAE:** " + " · ".join(s_parts))
+    yard = report.get("yard") or {}
+    if yard.get("enabled"):
+        lines.append(
+            f"**Judged per key against the yard** (`{yard['title']}`; tone curves out): "
+            + ", ".join(f"{k} `{v}`" for k, v in yard["keys"].items())
+            + ". A take's own faults still block it; the per-take verdicts without the yard are `verdict_per_take`."
+        )
     lines.append("")
     if report["set_findings"]:
         lines += ["## Set-Level & Register Findings (fix these first)", ""]
@@ -3014,6 +3183,7 @@ def run_audit(
     law_corpus: Path | None = None,
     law_cache: Path | None = None,
     notes_scope: str | None = None,
+    yard: dict | None = None,
 ) -> tuple[dict, list[Path]]:
     out_dir.mkdir(parents=True, exist_ok=True)
     takes = [
@@ -3039,6 +3209,12 @@ def run_audit(
                 "severity": "BLOCK",
                 "msg": f"Owner regression check '{n['id']}' failed on {n['worst_take']} ({n['value']:+.1f}, expect {n['expect']}): {n['words']}",
             })
+    yard_meta: dict = {"enabled": False}
+    if yard is not None:
+        # Per key against the yard; the plain register sums of the same likeness stay in the report, uncounted.
+        yard_meta, yard_findings = judge_by_yard(takes, yard)
+        yard_meta["plain_set_findings"] = [f for f in reg_findings if f["code"] in YARD_SET_LIKENESS]
+        reg_findings = [f for f in reg_findings if f["code"] not in YARD_SET_LIKENESS] + yard_findings
     set_findings = owner_note_blocks + vel_findings + reg_findings
 
     # Strip internal scratch keys before serializing
@@ -3057,6 +3233,7 @@ def run_audit(
         "title": title,
         "verdict": verdict,
         "law": law_meta,
+        "yard": yard_meta,
         "summary": compute_summary_metrics(takes),
         "counts": {
             "takes": len(takes),
@@ -3098,6 +3275,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--law-semitones", type=float, default=3.5, help="Half-width in semitones for --law (default 3.5)")
     ap.add_argument("--law-corpus", type=Path, help="External reference WAV dir or TSV for --law (implies --law)")
     ap.add_argument("--law-cache", type=Path, help="Optional JSON cache path for --law-corpus")
+    ap.add_argument("--yard", type=Path, help="Audit (or its folder) of the same sheets with a second real instrument as the candidate: judge per key against it")
     ap.add_argument("--zooms", type=int, nargs="?", const=3, default=0, help="Auto-zoom top N faults via sheets.py")
     ap.add_argument("--title", default="")
     ap.add_argument("--no-fail", action="store_true", help="Exit 0 even when BLOCK faults exist")
@@ -3140,6 +3318,7 @@ def main(argv: list[str] | None = None) -> int:
         law_corpus=args.law_corpus,
         law_cache=args.law_cache,
         notes_scope=args.notes_scope,
+        yard=load_yard(args.yard) if args.yard else None,
     )
     sm = report.get("summary") or {}
     sm_str = ""

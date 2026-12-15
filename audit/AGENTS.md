@@ -32,7 +32,12 @@ before an A/B listening page reaches the owner (2026-12-02).
   corpora when `>=3` same-string neighbours exist, so high-fret wound takes never distort low-fret
   plain takes); groups velocity contrast within each `<pickup>` prefix; escalates
   register-wide excess `>=+5 dB` on `>=2/3` of takes in sub-`0.72*f0` bands (cabinet boom under high
-  notes) to `BLOCK`.
+  notes) to `BLOCK`. `--yard <audit.json>` judges per key (the sheet's column) against a second real instrument, the same
+  sheets audited with its recording as the candidate (`judge_by_yard`; the owner, 2026-12-15: "yes, judge it per key"): one tone
+  curve per recording (the row's first word) out of both band maps, then each band cell and likeness detector is its mean distance
+  from the takes over the key less the yard's, graded by that detector's own thresholds (registers likewise, unsigned, since the
+  yard judges each instrument as the other); a fault of the candidate's own (`YARD_LIMITS` lacks its code) blocks its take as
+  before, and each take carries its key's verdict (the plain one in `verdict_per_take`).
 - `ab_strip.py`: builds 3 short (~12 s) blinded 48 kHz WAV strips (`strip_register_ab.wav`,
   `strip_velocity.wav`, `strip_attack_zoom.wav`) plus `critic_prompt.txt` and a hidden
   `blind_key.json` for an independent audio-capable multimodal critic pass.

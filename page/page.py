@@ -6,14 +6,15 @@ Promoted from mxm-twf-synth/tools/page.py into tools/mxm-tools/page/ so every pr
 
 Contract (workspace AGENTS.md):
   - Pressing a take or a sound plays that sound alone from its start (no Play button).
-  - Every take plays at one loudness (A-weighted over its first second), quietest peak at -1 dBFS,
-    models at their take's gain, sub-20 Hz stripped.
+  - Every take plays at one loudness (A-weighted over its first second; `--whole`: over all of it, for a take
+    of several notes), quietest peak at -1 dBFS, models at their take's gain, sub-20 Hz stripped.
   - Four pictures per take/model via mxm-drum-machine's ab_plot.py (when present in workspace).
   - Hard pre-page gate: if <root>/<newest_run>/audit.json has verdict == BLOCK, refuses to build
     unless `--allow-faults "<reason>"` is passed (and shows that reason + known faults on the page).
+    An audit judged per key against a second real instrument (audit.py --yard) gates by the keys the page plays.
 
 Usage:
-  python3 -E -P page.py <manifest.tsv> <root> <run> [<run2>...] [--allow-faults "reason"]
+  python3 -E -P page.py <manifest.tsv> <root> <run> [<run2>...] [--allow-faults "reason"] [--whole]
 """
 
 from __future__ import annotations
@@ -61,14 +62,19 @@ def onset(x: np.ndarray, rate: int | None = None) -> int:
     return int(np.argmax(a >= 0.01 * pk)) if pk > 0 else 0
 
 
+def picture_input(path: Path) -> dict:
+    """A sound as ab_plot draws it: one channel, a pair of microphones as its mix (ab_plot's own reader takes a pair's
+    interleaved samples for one channel's, every frequency halved)."""
+    x, rate = read_wav(path)
+    return {"x": x, "rate": rate, "onset": find_anchor(x, rate)[0]}
+
+
 def pictures(ident: int, title: str, f0: float | None, take: Path, model: Path, out: Path, fonts: dict):
     if ab_plot is None:
         return
     out.mkdir(parents=True, exist_ok=True)
-    m = ab_plot.read_wav(model)
-    t = ab_plot.read_wav(take)
-    m["onset"] = find_anchor(m["x"], m["rate"])[0]
-    t["onset"] = find_anchor(t["x"], t["rate"])[0]
+    m = picture_input(model)
+    t = picture_input(take)
     ab_plot.render(
         {"id": ident, "label": "", "machine": "", "voice": ""},
         f0,
@@ -87,25 +93,41 @@ def pictures(ident: int, title: str, f0: float | None, take: Path, model: Path, 
 
 
 def write16(path: Path, x: np.ndarray, rate: int):
+    """`x`: samples, or (frames, channels)."""
+    n = 1 if x.ndim == 1 else x.shape[1]
     y = np.clip(np.round(x * 32767.0), -32768, 32767).astype("<i2").tobytes()
     head = b"RIFF" + (36 + len(y)).to_bytes(4, "little") + b"WAVEfmt "
-    head += (16).to_bytes(4, "little") + (1).to_bytes(2, "little") + (1).to_bytes(2, "little")
-    head += rate.to_bytes(4, "little") + (rate * 2).to_bytes(4, "little")
-    head += (2).to_bytes(2, "little") + (16).to_bytes(2, "little") + b"data" + len(y).to_bytes(4, "little")
+    head += (16).to_bytes(4, "little") + (1).to_bytes(2, "little") + n.to_bytes(2, "little")
+    head += rate.to_bytes(4, "little") + (rate * 2 * n).to_bytes(4, "little")
+    head += (2 * n).to_bytes(2, "little") + (16).to_bytes(2, "little") + b"data" + len(y).to_bytes(4, "little")
     path.write_bytes(head + y)
 
 
-def loudness(x: np.ndarray, rate: int) -> float:
+def read_sound(path) -> tuple[np.ndarray, int]:
+    """A take or a render as the page plays it: a pair of microphones stays a pair, anything else mixed to one channel."""
+    x, rate = read_wav(path, mix=False)
+    if x.shape[1] != 2:
+        return strip_sub_audio(x.mean(axis=1), rate), rate
+    return np.stack([strip_sub_audio(side, rate) for side in x.T], axis=1), rate
+
+
+def loudness(x: np.ndarray, rate: int, whole: bool = False) -> float:
+    span = len(x) if whole else int(rate)
+    if x.ndim == 2:
+        # Two microphones apart cancel where they are mixed, so their powers are averaged, from the one onset.
+        a = onset(x.mean(axis=1), rate)
+        powers = [np.mean(a_weighted(side[a : a + span], rate) ** 2) for side in x.T]
+        return float(10.0 * np.log10(np.mean(powers) + 1e-30))
     a = onset(x, rate)
-    seg = x[a : a + int(rate)]
+    seg = x[a : a + span]
     if len(seg) < 16:
-        seg = x[: int(rate)]
+        seg = x[:span]
     aw = a_weighted(seg, rate)
     return float(10.0 * np.log10(np.mean(aw * aw) + 1e-30))
 
 
 def cut(x: np.ndarray, rate: int) -> np.ndarray:
-    i = max(0, onset(x, rate) - int(LEAD_S * rate))
+    i = max(0, onset(x if x.ndim == 1 else x.mean(axis=1), rate) - int(LEAD_S * rate))
     return x[i:]
 
 
@@ -166,9 +188,51 @@ def load_audits(root: Path, runs: list[str]) -> dict[str, dict]:
     return audits
 
 
+def judged_here(audit: dict, cols: set[str]) -> dict:
+    """The audit as the page plays it. An audit judged per key against a second real instrument (audit.py --yard)
+    judges a page by the keys it plays: their takes, their keys' findings and every finding not tied to a key."""
+    if not (audit.get("yard") or {}).get("enabled"):
+        return audit
+    takes = [t for t in audit.get("takes", []) if t["col"] in cols]
+    found = [
+        f for f in audit.get("set_findings", [])
+        if (f["key"] in cols if "key" in f else not f.get("keys") or set(f["keys"]) & cols)
+    ]
+    rank = {"PASS": 0, "WARN": 1, "BLOCK": 2}
+    verdict = max([t["verdict"] for t in takes] + [f["severity"] for f in found] + ["PASS"], key=rank.get)
+    counts = {
+        "takes": len(takes),
+        "block_takes": sum(1 for t in takes if t["verdict"] == "BLOCK"),
+        "warn_takes": sum(1 for t in takes if t["verdict"] == "WARN"),
+        "pass_takes": sum(1 for t in takes if t["verdict"] == "PASS"),
+        "set_blocks": sum(1 for f in found if f["severity"] == "BLOCK"),
+        "set_warns": sum(1 for f in found if f["severity"] == "WARN"),
+    }
+    return audit | {"verdict": verdict, "counts": counts, "set_findings": found, "takes": takes}
+
+
+def pair_of_sides(by_take: dict, note: str, row: str) -> dict | None:
+    """A pair of microphones played as one, its sides audited apart (rows "<row> L" and "<row> R"): the worse
+    verdict, and the findings of both, worst first."""
+    sides = [by_take[(note, f"{row} {s}")] for s in ("L", "R") if (note, f"{row} {s}") in by_take]
+    if not sides:
+        return None
+    rank = {"PASS": 0, "WARN": 1, "BLOCK": 2}
+    found = sorted((f for t in sides for f in t["findings"]), key=lambda f: -rank.get(f["severity"], 0))
+    return {"verdict": max((t["verdict"] for t in sides), key=rank.get), "findings": found}
+
+
+def manifest_cols(manifest: Path) -> set[str]:
+    return {
+        line.split("\t")[1] for line in manifest.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.startswith("#") and len(line.split("\t")) > 1
+    }
+
+
 def parse_args(argv: list[str]):
     allow_faults = None
     out_dir = None
+    whole = False
     pos = []
     i = 0
     while i < len(argv):
@@ -180,20 +244,23 @@ def parse_args(argv: list[str]):
         elif argv[i] == "--out":
             out_dir = Path(argv[i + 1])
             i += 2
+        elif argv[i] == "--whole":
+            whole = True
+            i += 1
         else:
             pos.append(argv[i])
             i += 1
     if len(pos) < 3:
-        sys.exit("Usage: page.py <manifest.tsv> <root> <run> [<run2>...] [--allow-faults <reason>] [--out <dir>]")
-    return Path(pos[0]), Path(pos[1]), pos[2:], allow_faults, out_dir
+        sys.exit("Usage: page.py <manifest.tsv> <root> <run> [<run2>...] [--allow-faults <reason>] [--out <dir>] [--whole]")
+    return Path(pos[0]), Path(pos[1]), pos[2:], allow_faults, out_dir, whole
 
 
 def main(argv: list[str] | None = None):
     guard_heavy("page", max_gib=8, allow_reexec=(argv is None))
-    manifest, root, runs, allow_faults, out_override = parse_args(sys.argv[1:] if argv is None else argv)
+    manifest, root, runs, allow_faults, out_override, whole = parse_args(sys.argv[1:] if argv is None else argv)
 
     # --- Hard Pre-Page Audit Gate ---
-    audits = load_audits(root, runs)
+    audits = {r: judged_here(a, manifest_cols(manifest)) for r, a in load_audits(root, runs).items()}
     newest = runs[0]
     if newest in audits and audits[newest].get("verdict") == "BLOCK":
         a = audits[newest]
@@ -243,16 +310,16 @@ def main(argv: list[str] | None = None):
             renders = {r: p for r, p in renders.items() if p.exists()}
             if not renders:
                 continue
-            x, rx = read_wav(path)
-            take_s = cut(strip_sub_audio(x, rx), rx)
-            take_l = loudness(take_s, rx)
+            x, rx = read_sound(path)
+            take_s = cut(x, rx)
+            take_l = loudness(take_s, rx, whole)
             sounds = {"take": (take_s, rx)}
             for r, p in renders.items():
-                y, ry = read_wav(p)
-                mod_s = cut(strip_sub_audio(y, ry), ry)
+                y, ry = read_sound(p)
+                mod_s = cut(y, ry)
                 # Match each model's anchored A-weighted loudness to its take's before peak headroom scaling,
                 # so a pre-pluck rustle in a take never biases model-vs-take level on the listening page.
-                mod_s = mod_s * (10.0 ** ((take_l - loudness(mod_s, ry)) / 20.0))
+                mod_s = mod_s * (10.0 ** ((take_l - loudness(mod_s, ry, whole)) / 20.0))
                 sounds[r] = (mod_s, ry)
             yield name, note, strength, sounds
 
@@ -263,7 +330,7 @@ def main(argv: list[str] | None = None):
             continue
         top_gain = 10.0 ** (-1.0 / 20.0) / peak
         take, rate = sounds["take"]
-        gains[name] = (top_gain, loudness(take, rate) + 20.0 * np.log10(top_gain))
+        gains[name] = (top_gain, loudness(take, rate, whole) + 20.0 * np.log10(top_gain))
     level = min((g[1] for g in gains.values()), default=0.0)
 
     takes = []
@@ -289,7 +356,7 @@ def main(argv: list[str] | None = None):
         for r in runs:
             n5, best = top_listener(root / r / "cmp" / f"{name}.json")
             run_rec: dict = {"five": n5, "top": best}
-            at = audit_by_take.get(r, {}).get((note, strength))
+            at = audit_by_take.get(r, {}).get((note, strength)) or pair_of_sides(audit_by_take.get(r, {}), note, strength)
             if at:
                 run_rec["audit"] = {
                     "verdict": at["verdict"],
