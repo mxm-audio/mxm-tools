@@ -61,7 +61,7 @@ material library was used** (root *Don't open existing implementations*).
 | `src/rng.rs` | The per-index streams and the normal draw, on `mxm-rng`'s SplitMix64 |
 | `src/catalogue/mod.rs` | The catalogue: `FAMILIES`, the 100 `ARCHETYPES`, the wave-solving limit, each space's sources, positions and class reference; V9 comparison; each file's normalizing reference distance, the sidecar level patch and the consumer check the release uses |
 | `src/catalogue/materials.rs` | The research page's absorption rows, further rows from its notes' full tables, and surfaces blended from them by area with the depth rule's scattering and the detail share combined into it |
-| `src/catalogue/spaces/` | `mod.rs`: the generators the spaces share (a box and its standard layout, a box holding solids, pilasters and ceiling ribs as solids, a swept cross-section, a domed polygon, a sloping ceiling). One module per family (`rooms`, `studios`, `chambers`, `vehicles`, `halls`, `venues`, `worship`, `industrial`, `transit`): each space's geometry, blends, sources, positions, reference and notes |
+| `src/catalogue/spaces/` | `mod.rs`: the generators the spaces share (a box and its standard layout, a box holding solids, pilasters and ceiling ribs as solids, a seat facing −x, a cylinder along y, a swept cross-section, a domed polygon, a sloping ceiling). One module per family (`rooms`, `studios`, `chambers`, `vehicles`, `halls`, `venues`, `worship`, `industrial`, `transit`): each space's geometry, blends, sources, positions, reference and notes |
 | `src/bin/catalogue.rs` | `estimate`, `geometry` (each room as a Wavefront OBJ under `target/mxm-room-ir/geometry/`, for looking at; nothing reads it back), `render` (the far positions into `target/mxm-room-ir/catalogue/`, resumable; `--near` adds the near positions, `--true-stereo` the pair), `v9` (`--near` checks the near positions too), `release` (into `impulses/`; `--near` and `--true-stereo` release what they add) |
 | `impulses/` | **Project-generated; never edited by hand.** The catalogue release: per archetype the far position's stereo file (100 32-bit float WAVs at 48 kHz) in `<family>/<slug>/`, a JSON sidecar each in the room's `metadata/` subfolder, and `manifest.json`, which lists both paths and each file's family; the near position only when released with `--near`, a true-stereo pair per position only with `--true-stereo`. Written only by `catalogue -- release`. The sidecars and manifest are committed; the WAVs are ignored and rebuilt locally |
 | `tests/geometric_hybrid.rs` | R2's proofs: V4, V5, V6, V7, V10 ray convergence, time zero with late synthesis |
@@ -385,16 +385,90 @@ Each contract as it was written, with its reasons and measurements.
   churches; boulders and hanging slabs at angles in the rock cave; a bar, riser and tables in the
   pub, jazz club and basement club; plant and ducts in the plant room; columns in the mill loft;
   kiosks and benches in the station concourse and airport terminal. Two were taken back out: the
-  living room, gated, left its class at 250 Hz, and the empty warehouse is empty — racking
-  contradicts the archetype's own occupancy. The gated cathedral and stone church keep their pews
-  as a floor blend until the reported churches have been listened to.
+  living room, gated, left its class at 250 Hz (it has its furniture again since the remodels of
+  2026-12-14, below, and stays in its class), and the empty warehouse is empty — racking
+  contradicts the archetype's own occupancy. The gated cathedral and stone church kept their pews
+  as a floor blend until the reported churches had been listened to; since every room was
+  remodelled (2026-12-14, below) they carry them as solids and stay in their class.
 - **The solids' footprint matches the floor area the blend gave up.** A block's faces come to about
   four times its footprint, so the row over a quarter of them absorbs what its footprint did — but
   only if the footprints add up. Eighteen pew rows covering 190 m² replaced 450 m² of a baroque
   nave's pew fraction and the church rang a fifth longer; a pub whose floor gave up 38 m² of seating
   and gained 12 m² of bar and tables ran 1.28 times long at 1 kHz. Size the solids to the area, then
-  measure: a room whose decay moves more than a fifth against the release before it goes back as it
-  was, and a gated room that leaves its class always does.
+  measure: a gated room that leaves its class goes back as it was. *Until 2026-12-14 a room whose
+  decay moved more than a fifth against the release went back too; the owner dropped that for
+  rooms remodelled for realism: "if these are the renders from the current IRs that rule should
+  not be followed. I want them to be better than those."*
+- **A seating row lies on a solid once** (2026-12-14). The seats and pews rows are measured per floor
+  area of seating and hold the whole seat, back and sides included. So a solid carries the row over
+  that area only — a sofa's top, or a pew bank's seating-block area spread over its pews (about a
+  third of their faces) — and the hard row over the rest. A wood-lining frame on the other three
+  quarters counted the upholstery twice: the remodelled living room decayed 0.46 s at 500 Hz in
+  Eyring against 0.70–0.74 s measured. The rooms furnished on 2026-09-16 (bed, library chairs, the
+  kitchen bench, the baroque, romanesque and basilica pews) carried a wood-lining frame row until
+  every room was remodelled (2026-12-14, below); no room carries one now. A frame had held low
+  absorption some rooms relied on: the romanesque and baroque churches, without it, ring longer at
+  125–250 Hz.
+- **Three rooms remodelled for realism** (owner, 2026-12-14: the rooms "are too simple to give very
+  realistic IRs. I would like the models to be more complete"). Each was a bare six-face box with
+  its contents folded into a floor blend; each is now modelled. T30 125 Hz–4 kHz, today's code
+  before against after, from the far position's full render:
+  - *Living room* (84 faces): a 6.2 × 4.5 m plan, widened from 5.6 × 4.3 m so that it lies in
+    Hoshi's measured 74–175 m³; a chimney breast with two alcoves; a splayed bay window with
+    curtains; a sofa with arms (the far listener sits on it), two armchairs, a coffee table top, a
+    sideboard under a wall-hung television, a bookcase. 0.63 0.62 0.72 0.72 0.68 0.71 →
+    0.61 0.60 0.71 0.83 0.75 0.73 s, every octave inside the gated class (250 Hz by the JND);
+    broadband EDT 0.54 → 0.64 s against T30 0.71 s, and 63 Hz T30 0.79 → 0.59 s.
+  - *Large live room* (224 faces): an isolation booth built into one corner; the control room's
+    glass splayed in a shallow bay with a 2.8 m head; pilasters and cased ceiling beams; a grand
+    piano with its lid open, a drum kit on a hollow riser, two gobos round an amplifier, a bass
+    cabinet, membrane traps in the two rear corners, three diffusers on the rear wall.
+    1.28 1.24 1.31 1.53 1.48 1.31 → 1.15 1.27 1.38 1.56 1.50 1.31 s, mid-band 1.47 s inside the 1.2–1.6 s estimate; 63 Hz T30
+    1.81 → 1.05 s. Ceiling beams as wood lining (70 m²) and porous traps in all four corners first
+    made it a booth (Eyring 0.8–1.0 s); cased beams are plaster, and traps in a live room are
+    membranes.
+  - *Concrete church* (516 faces): a sanctuary platform two steps up (standing, in
+    `box_with_prisms`) with an altar and an ambo; 44 pews in two banks; six concrete portal frames;
+    an organ gallery with a parapet and the organ case; a font. 5.24 5.18 5.27 5.41 4.38 3.19 →
+    4.72 5.01 5.19 5.34 4.24 3.16 s. Reported: 250 Hz–4 kHz inside the class, 125 Hz 4.72 s
+    against a widened 4.62 s — the class is 4,800–9,100 m³ and this church 14,900 m³.
+  Image-source arrivals to order 3 fell from a box's 63 to 45, 32 and 25: the solids occlude. The
+  church renders in 15 s.
+- **Every room remodelled for realism** (owner, 2026-12-14, after an A/B of the three above:
+  "There is a clear audible difference to me. We should implement this for all the Impulse
+  responses."). The nine families were remodelled in parallel to one brief and merged. Each room's
+  `notes` say what it now holds and which stand-in rows it uses; no row was added or edited.
+  - *What changed:* plan shapes (alcoves, bays, splays, recesses, aisles, stage houses), structure
+    (columns, piers and arcades, frames, trusses, beams, balconies and galleries) and contents
+    (furniture, seating as row blocks, equipment, vehicles' seats) as solids; detail under about
+    0.3 m stays depth. Of the 100, only the shipping container is still a box: nothing in an empty
+    container is deeper than its corrugation. Faces went from 6 for most rooms to a median of 148,
+    the largest under 600.
+  - *Against the references* (V9's comparison, the release of `RECIPE_EPOCH` 4 against these renders;
+    no reference changed): 88 of 100 rooms are inside, 74 were, and none that was inside left. The 8
+    gated classes all pass, as they did. Newly inside, 14: vocal booth, piano room, rehearsal room,
+    pub, ice rink, car park, underpass, glass atrium, city bus, small concert hall, drama theatre,
+    rock cave, school corridor and concrete stairwell. Outside, 12, all reported and all outside in
+    the release too. Nearer at every octave still missed: the bedroom (125 Hz), chamber music hall
+    (500 Hz), basilica (2 and 4 kHz), domed church (125 and 250 Hz), concrete church (125 Hz), rail
+    tunnel (4 kHz), metro (125 Hz, 4 kHz) and road tunnel (250 Hz, 500 Hz, 4 kHz). Further at some:
+    the horseshoe opera (all six octaves long, 250 Hz further), the small chapel (250 Hz, 2 and
+    4 kHz further), the romanesque and baroque churches (125 and 250 Hz, both further: the pews'
+    wood-lining frames had absorbed there).
+  - *Moved where no reference judges it:* the velodrome rings longer at 2–4 kHz; the open-plan
+    office's T30 at 250 Hz rose (a double slope; its T20 reference holds). The car's gated margins
+    are thin: a receiver moved 1 cm shifts its 250 Hz T20 by up to 0.07 s.
+  - *Positions* moved only for a physical reason, named in each room's notes: the five concert
+    halls turned so their rows run along y and face a stage at x = 0 (stepped seating prisms run
+    along y); sources onto stages, PA stacks, a combo's speakers or a grand's soundboard; receivers
+    into aisles and onto seats, out of parked cars, water and shadows.
+  - *Every receiver sees its centre source,* added to the contract that day: no edge diffracts in
+    the catalogue, so a landing or a bookstack between them leaves no early sound at all. The
+    stairwell's far listener first stood on the top landing with the source hidden beneath it, no
+    image-source arrival; it now looks down the well at a source at the stair's foot. The library,
+    airport, car park and water tank moved a receiver or a solid for the same reason.
+  - **Released 2026-12-15** on the owner's word: 100 far stereo files, 178 MB, all through V12. The
+    sidecars before it are in git history.
 - **Edge diffraction is not rendered in the catalogue.** Its first-order field matters most at the
   direct sound's shadow boundary; committed files exclude the direct sound, every receiver sees its
   centre source, and every sidecar says so.

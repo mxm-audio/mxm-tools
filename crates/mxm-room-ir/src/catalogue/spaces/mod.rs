@@ -161,6 +161,51 @@ fn block(x: (f64, f64), y: (f64, f64), z: (f64, f64), material: &Material) -> Pr
     }
 }
 
+/// A seat facing −x, its back toward +x: the L of a cushion and its back in (x, z), swept along
+/// `y`. `x` runs from the seat's front edge through the back's front face to its rear; `z` from
+/// the seat's underside (clear of the floor: legs are left out) through the cushion's top to the
+/// back's top. A sofa, an armchair facing −x, a pew.
+fn seat_facing_minus_x(
+    (front, back_face, rear): (f64, f64, f64),
+    (under, cushion, top): (f64, f64, f64),
+    y: (f64, f64),
+    material: &Material,
+) -> Prism {
+    Prism {
+        section: vec![
+            (front, under),
+            (rear, under),
+            (rear, top),
+            (back_face, top),
+            (back_face, cushion),
+            (front, cushion),
+        ],
+        y,
+        material: material.clone(),
+    }
+}
+
+/// A cylinder lying along y, as a regular polygon of `sides` around `centre` in (x, z): a kick
+/// drum, a duct, a drum of cable.
+fn cylinder_along_y(
+    centre: (f64, f64),
+    radius: f64,
+    sides: usize,
+    y: (f64, f64),
+    material: &Material,
+) -> Prism {
+    Prism {
+        section: (0..sides)
+            .map(|k| {
+                let a = 2.0 * PI * k as f64 / sides as f64;
+                (centre.0 + radius * a.cos(), centre.1 + radius * a.sin())
+            })
+            .collect(),
+        y,
+        material: material.clone(),
+    }
+}
+
 /// `count` blocks in a row along `long`, evenly spaced from `span.0` to `span.1` and `width` each
 /// along that axis; `across` and `z` are the same for every one. Rows of seats, pews, desks,
 /// shelving, benches.

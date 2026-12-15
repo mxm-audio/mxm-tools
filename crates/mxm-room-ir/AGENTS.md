@@ -106,10 +106,9 @@ Each section's reasons and measurements are under the same heading in
 - **The WAVs are not committed**; the sidecars and `manifest.json` are, so a release is reviewed as a
   diff. The WAVs were built locally with `catalogue -- render` and `-- release`.
 - **The released impulses are the owner's approved set of 2026-12-15** ("THese are the new approved
-  impulses", to "replace the old ones evereywhere"), which the committed sidecars describe. Never
-  re-render or re-release them without the owner's word. **`src/catalogue/` does not describe them
-  yet**: 97 of the 100 rooms' sidecars name geometry that is not in this repository, so `render` or
-  `release` from this code would put other rooms in their place. The scenes' code comes in first.
+  impulses", to "replace the old ones evereywhere"): the remodelled rooms of `src/catalogue/`,
+  released at `RECIPE_EPOCH` 5, which the committed sidecars describe. Never re-render or re-release
+  them without the owner's word.
 - A release is **installed, not bundled**: a versioned download installed under the platform's
   local data directory at `mxm/impulses/`; the plugin's reading of it is owned by
   `plugins/mxm-fx-convolution/AGENTS.md` in the mxm-fx-convolution repository. **Released under
@@ -130,8 +129,16 @@ Each section's reasons and measurements are under the same heading in
   absorption on its walls. A long corridor is diffuse, not non-diffuse.
 - Standing solids only in `Room::box_with_prisms`; floating solids anywhere via `Room::with_solids`.
   **A solid replaces the floor part that stood for it, never doubles it**, and its footprint matches
-  the area the blend gave up. A room whose decay moves more than a fifth against the release before
-  it goes back as it was; so does a gated room that leaves its class.
+  the area the blend gave up. A gated room that leaves its class goes back as it was. **A room
+  remodelled for realism is not held to its release** (the owner, 2026-12-14: *"I want them to be
+  better than those"*): its class reference is the measure, and a reported room's miss is reported.
+- **A room is modelled as built** (the owner, 2026-12-14: "We should implement this for all the
+  Impulse responses"): its plan shape, structure and contents are geometry, solids where they
+  stand free; detail under about 0.3 m stays depth. Keep a room's faces under about 600.
+- **A seating row lies on a solid once:** the seats or pews row over the seating's floor area, the
+  hard row over the solid's other faces, never a wood-lining frame (2026-12-14).
+- **Every receiver sees its centre source:** no face or solid crosses the line between them, near
+  or far. No test holds it: check the OBJ, and an `image_source_arrivals` of 0 means a blocked line.
 - Edge diffraction is not rendered in the catalogue. V12 is a rules check against the consumer's WAV
   rules. V9 gates only classes with a range measured in more than one room; the rest are reported.
   Sources: omni, `centre` for stereo, `left`/`right` for the true-stereo pair.
