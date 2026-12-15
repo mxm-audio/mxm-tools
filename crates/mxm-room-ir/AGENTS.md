@@ -105,17 +105,18 @@ Each section's reasons and measurements are under the same heading in
   fade; metrics come from the uncapped full-response render. 32-bit float WAV at 48 kHz.
 - **The WAVs are not committed**; the sidecars and `manifest.json` are, so a release is reviewed as a
   diff. The WAVs were built locally with `catalogue -- render` and `-- release`.
-- **The released impulses are final** (the owner, 2026-10-15: *"The impulses are done. If we render
-  new ones they will be different."*). Never re-render or re-release them. They are `RECIPE_EPOCH` 4's
-  renders, which the committed sidecars describe; today's code (epoch 5, since O6) renders them
-  differently, by rounding.
+- **The released impulses are the owner's approved set of 2026-12-15** ("THese are the new approved
+  impulses", to "replace the old ones evereywhere"), which the committed sidecars describe. Never
+  re-render or re-release them without the owner's word. **`src/catalogue/` does not describe them
+  yet**: 97 of the 100 rooms' sidecars name geometry that is not in this repository, so `render` or
+  `release` from this code would put other rooms in their place. The scenes' code comes in first.
 - A release is **installed, not bundled**: a versioned download installed under the platform's
   local data directory at `mxm/impulses/`; the plugin's reading of it is owned by
   `plugins/mxm-fx-convolution/AGENTS.md` in the mxm-fx-convolution repository. **Released under
   GPL-3.0-or-later** (the owner, 2026-11-17: "relased as gpl-3 too"), as the MXM portal's content
-  product `mxm-impulses`: 0.1.0, the 100 far stereo rooms with their sidecars, `manifest.json`,
+  product `mxm-impulses`: 0.2.0, the 100 far stereo rooms with their sidecars, `manifest.json`,
   `LICENSE` and a notice, packed from a copy checked against the committed sidecars (the beta,
-  2026-11-17).
+  2026-12-15). 0.1.0, the set before, stays installable.
 
 ## The catalogue
 - The target is **plausible**, generic rooms only: no archetype copies a real building. Scenes are
