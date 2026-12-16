@@ -1,2 +1,4 @@
 /target
 __pycache__/
+# The release WAVs: built locally, only their sidecars and manifest are committed.
+/crates/mxm-room-ir/impulses/**/*.wav

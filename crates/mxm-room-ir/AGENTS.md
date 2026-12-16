@@ -103,8 +103,9 @@ Each section's reasons and measurements are under the same heading in
 - Each released file peaks at −1 dBFS; `reference_distance_m` records its gain. The direct sound is
   excluded; time zero stays at the earliest arrival. Committed files end by 10 s with a recorded
   fade; metrics come from the uncapped full-response render. 32-bit float WAV at 48 kHz.
-- **The WAVs are not committed**; the sidecars and `manifest.json` are, so a release is reviewed as a
-  diff. The WAVs were built locally with `catalogue -- render` and `-- release`.
+- **The WAVs are not committed**, and the root `.gitignore` keeps them out (the owner, 2026-12-16:
+  "keep the impulses themself out of the repo"); the sidecars and `manifest.json` are, so a release
+  is reviewed as a diff. The WAVs were built locally with `catalogue -- render` and `-- release`.
 - **The released impulses are the owner's approved set of 2026-12-15** ("THese are the new approved
   impulses", to "replace the old ones evereywhere"): the remodelled rooms of `src/catalogue/`,
   released at `RECIPE_EPOCH` 5, which the committed sidecars describe. Never re-render or re-release
