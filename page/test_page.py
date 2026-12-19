@@ -69,6 +69,24 @@ class PageGateTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue((self.root / "page" / "index.html").exists())
 
+    def test_page_json_names_the_sounds_and_the_page(self):
+        self._write_audit("PASS")
+        (self.root / "page.json").write_text(json.dumps({
+            "title": "Plain and scene", "lede": "Each object alone, then in a scene.",
+            "names": {"take": "Plain object", "r1": "Scene"},
+            "legend": [["C4", "A bar struck once."]],
+        }), encoding="utf-8")
+        r = subprocess.run(
+            [sys.executable, "-E", "-P", str(HERE / "page.py"), str(self.manifest), str(self.root), "r1"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data_js = (self.root / "page" / "page-data.js").read_text(encoding="utf-8")
+        data = json.loads(data_js.split("const DATA = ", 1)[1].rstrip().rstrip(";"))
+        self.assertEqual(data["names"], {"take": "Plain object", "r1": "Scene"})
+        self.assertEqual(data["title"], "Plain and scene")
+        self.assertEqual(data["legend"], [["C4", "A bar struck once."]])
+
     def test_a_pair_is_drawn_as_its_mix_at_its_own_pitch(self):
         import numpy as np
         sys.path.insert(0, str(HERE))

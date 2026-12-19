@@ -32,8 +32,11 @@ one listening bench, one hard pre-page audit gate, and one quick fault-tagging w
   refuses to publish (exits 2) unless `--allow-faults "<reason>"` is given, in which case the
   reason and known faults are shown in a banner at the top of `page.html`. An audit judged per key against a second real
   instrument (`audit.py --yard`) gates by the keys the page plays (`judged_here`): a key that blocks can stay off the page.
-- **The sounds carry their own names**: where the take is not a recording (a full note beside its loop),
-  `names` in `page-data.js` says what each is (`take` and each run); the default is "Recording".
+- **The sounds carry their own names**: where the take is not a recording (a full note beside its loop,
+  a plain object beside its scenes), `names` in `page-data.js` says what each is (`take` and each run);
+  the default is "Recording". `page.py` takes them, with the page's `title`, `eyebrow` and `lede`, and
+  a `legend` of `[name, what]` pairs shown under the lede (a line on each sound), from an optional
+  `<root>/page.json`.
 - **Backwards compatibility**: `instruments/mxm-twf-synth/tools/page.py` forwards here so all
   existing scripts keep working unchanged.
 

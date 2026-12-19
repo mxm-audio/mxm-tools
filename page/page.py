@@ -383,6 +383,12 @@ def main(argv: list[str] | None = None):
     for key, value in zip(("title", "eyebrow", "lede"), header(manifest, root, runs)):
         if value:
             data[key] = value
+    # A set whose takes are not recordings says what it is, what each sound is, and in `legend` a
+    # line on each note (its [name, what] pairs), in <root>/page.json.
+    meta = root / "page.json"
+    if meta.exists():
+        extra = json.loads(meta.read_text(encoding="utf-8"))
+        data.update({k: extra[k] for k in ("title", "eyebrow", "lede", "names", "legend") if k in extra})
     if newest in audits:
         a = audits[newest]
         data["audit"] = {
