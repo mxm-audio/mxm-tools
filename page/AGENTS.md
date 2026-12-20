@@ -16,7 +16,7 @@ one listening bench, one hard pre-page audit gate, and one quick fault-tagging w
   audit verdict banner & cell badges, and one-click owner fault tagger copying structured feedback
   for the agent / `owner_notes.tsv`).
 - `test_page.py`: synthetic unit tests verifying the pre-page `BLOCK` gate, `--allow-faults`
-  override banner, and `PASS` publishing.
+  override banner, `PASS` publishing, and a page with no reference.
 
 ## Local Contracts
 
@@ -37,6 +37,10 @@ one listening bench, one hard pre-page audit gate, and one quick fault-tagging w
   the default is "Recording". `page.py` takes them, with the page's `title`, `eyebrow` and `lede`, and
   a `legend` of `[name, what]` pairs shown under the lede (a line on each sound), from an optional
   `<root>/page.json`.
+- **A sound with nothing to compare it to plays alone** (the owner, 2026-12-20, of an abstract
+  instrument's Init beside its factory sounds: "They have nothing to do with each other"): a
+  manifest row's path is `-`, the page has no take, and each run's sound is drawn and played by
+  itself; with several runs the first sets the loudness.
 - **Backwards compatibility**: `instruments/mxm-twf-synth/tools/page.py` forwards here so all
   existing scripts keep working unchanged.
 

@@ -15,6 +15,9 @@ Contract (workspace AGENTS.md):
 
 Usage:
   python3 -E -P page.py <manifest.tsv> <root> <run> [<run2>...] [--allow-faults "reason"] [--whole]
+
+A manifest row's path is `-` for a sound with nothing to compare it to (an abstract instrument's
+factory sound): the page plays and draws the runs alone.
 """
 
 from __future__ import annotations
@@ -69,12 +72,13 @@ def picture_input(path: Path) -> dict:
     return {"x": x, "rate": rate, "onset": find_anchor(x, rate)[0]}
 
 
-def pictures(ident: int, title: str, f0: float | None, take: Path, model: Path, out: Path, fonts: dict):
+def pictures(ident: int, title: str, f0: float | None, take: Path | None, model: Path, out: Path, fonts: dict):
+    """`take` None: a sound with nothing to compare it to, drawn alone."""
     if ab_plot is None:
         return
     out.mkdir(parents=True, exist_ok=True)
     m = picture_input(model)
-    t = picture_input(take)
+    t = picture_input(take) if take is not None else None
     ab_plot.render(
         {"id": ident, "label": "", "machine": "", "voice": ""},
         f0,
@@ -90,6 +94,11 @@ def pictures(ident: int, title: str, f0: float | None, take: Path, model: Path, 
         draw.rectangle([0, 0, ab_plot.WIDTH, ab_plot.TOP - 1], fill="white")
         draw.text((ab_plot.LEFT, 6), f"{title}  ·  {name}", fill=ab_plot.TEXT, font=fonts["title"])
         img.save(path, optimize=True)
+
+
+def first(sounds: dict) -> tuple[np.ndarray, int]:
+    """The take, or with no reference the first run's sound."""
+    return sounds["take"] if "take" in sounds else next(iter(sounds.values()))
 
 
 def write16(path: Path, x: np.ndarray, rate: int):
@@ -310,13 +319,19 @@ def main(argv: list[str] | None = None):
             renders = {r: p for r, p in renders.items() if p.exists()}
             if not renders:
                 continue
-            x, rx = read_sound(path)
-            take_s = cut(x, rx)
-            take_l = loudness(take_s, rx, whole)
-            sounds = {"take": (take_s, rx)}
+            sounds = {}
+            take_l = None
+            if path != "-":
+                x, rx = read_sound(path)
+                take_s = cut(x, rx)
+                take_l = loudness(take_s, rx, whole)
+                sounds["take"] = (take_s, rx)
             for r, p in renders.items():
                 y, ry = read_sound(p)
                 mod_s = cut(y, ry)
+                if take_l is None:
+                    # No reference ("-"): the first run sets the loudness the others are matched to.
+                    take_l = loudness(mod_s, ry, whole)
                 # Match each model's anchored A-weighted loudness to its take's before peak headroom scaling,
                 # so a pre-pluck rustle in a take never biases model-vs-take level on the listening page.
                 mod_s = mod_s * (10.0 ** ((take_l - loudness(mod_s, ry, whole)) / 20.0))
@@ -329,7 +344,7 @@ def main(argv: list[str] | None = None):
         if peak <= 0:
             continue
         top_gain = 10.0 ** (-1.0 / 20.0) / peak
-        take, rate = sounds["take"]
+        take, rate = first(sounds)
         gains[name] = (top_gain, loudness(take, rate, whole) + 20.0 * np.log10(top_gain))
     level = min((g[1] for g in gains.values()), default=0.0)
 
@@ -349,7 +364,7 @@ def main(argv: list[str] | None = None):
             "note": note,
             "strength": strength,
             "files": files,
-            "duration": round(len(sounds["take"][0]) / sounds["take"][1], 2),
+            "duration": round(len(first(sounds)[0]) / first(sounds)[1], 2),
             "runs": {},
         }
         title = f"{note} {'medium' if strength == 'med' else strength}"
@@ -369,7 +384,7 @@ def main(argv: list[str] | None = None):
                     ident,
                     title + ("" if len(runs) == 1 else f", model {r}"),
                     f0s.get(name),
-                    out / files["take"],
+                    out / files["take"] if "take" in files else None,
                     out / files[r],
                     out / "images" / r,
                     fonts,

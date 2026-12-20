@@ -87,6 +87,19 @@ class PageGateTests(unittest.TestCase):
         self.assertEqual(data["title"], "Plain and scene")
         self.assertEqual(data["legend"], [["C4", "A bar struck once."]])
 
+    def test_a_sound_with_nothing_to_compare_it_to_plays_alone(self):
+        self._write_audit("PASS")
+        self.manifest.write_text("t1\tA3\tmf\t-\n", encoding="utf-8")
+        r = subprocess.run(
+            [sys.executable, "-E", "-P", str(HERE / "page.py"), str(self.manifest), str(self.root), "r1"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data_js = (self.root / "page" / "page-data.js").read_text(encoding="utf-8")
+        data = json.loads(data_js.split("const DATA = ", 1)[1].rstrip().rstrip(";"))
+        self.assertEqual(data["takes"][0]["files"], {"r1": "audio/t1-r1.wav"})
+        self.assertGreater(data["takes"][0]["duration"], 0.3)
+
     def test_a_pair_is_drawn_as_its_mix_at_its_own_pitch(self):
         import numpy as np
         sys.path.insert(0, str(HERE))

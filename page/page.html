@@ -180,7 +180,9 @@ kbd { font: 600 0.85em/1 var(--font-data); border: 1px solid var(--rule); border
 <script>
 const RUNS = DATA.runs, NOW = RUNS[0], WAS = RUNS[RUNS.length - 1], MANY = RUNS.length > 1;
 const NAMES = DATA.names || {}, runName = r => NAMES[r] || r;
-const SOURCES = [["take", NAMES.take || "Recording"], ...RUNS.map(r => [r, NAMES[r] || (MANY ? "Model " + r : "Model")])];
+// A set with nothing to compare it to (every take's path `-`) has no take: its sounds play alone.
+const HAS_TAKE = DATA.takes.some(t => t.files.take);
+const SOURCES = [...(HAS_TAKE ? [["take", NAMES.take || "Recording"]] : []), ...RUNS.map(r => [r, NAMES[r] || (MANY ? "Model " + r : "Model")])];
 const COUNTED = DATA.takes.some(t => RUNS.some(r => t.runs[r] && t.runs[r].five != null));
 const HAS_AUDIT = DATA.takes.some(t => RUNS.some(r => t.runs[r] && t.runs[r].audit));
 
@@ -225,7 +227,7 @@ const midi = n => { const m = /^([A-G])(b|#)?(-?\d)$/.exec(n); if (!m) return 0;
   return 12 * (+m[3] + 1) + {C:0,D:2,E:4,F:5,G:7,A:9,B:11}[m[1]] + (m[2] === "#" ? 1 : m[2] === "b" ? -1 : 0); };
 const notes = [...new Set(DATA.takes.map(t => t.note))].sort((a, b) => midi(a) - midi(b));
 const find = (note, s) => DATA.takes.find(t => t.note === note && t.strength === s);
-const state = { take: null, source: "take", model: NOW, playing: false, repeat: false, players: {}, raf: 0 };
+const state = { take: null, source: SOURCES[0][0], model: NOW, playing: false, repeat: false, players: {}, raf: 0 };
 const el = id => document.getElementById(id);
 
 // --- Quick Owner Feedback state (persisted in localStorage per page/runs) ---
@@ -307,7 +309,7 @@ function formatFeedback() {
   return lines.join("\n");
 }
 
-function clock() { return state.players[state.source] || state.players.take; }
+function clock() { return state.players[state.source] || state.players[SOURCES[0][0]]; }
 function noteMissing() {
   const st = el("status");
   if (state.take && !state.players[state.source]) {
@@ -432,11 +434,16 @@ function readout() {
   pictures();
 }
 
-const VIEWS = [
+const VIEWS = HAS_TAKE ? [
   ["spectrogram", "Spectrogram", "The model, the recording (Original) and the model minus the recording, over the whole note: red where the model is louder, blue where it is quieter, full colour at 24 dB."],
   ["whole", "Whole note", "The whole note to −60 dB: the model's waveform, the recording's, and both their levels in dB, teal the model and orange the recording."],
   ["onset", "Onset", "The strike's first six half-waves: the model, the recording, and both over each other."],
   ["cycles", "Cycles", "Sixteen periods of the note: its pitch against the grid, the wave's shape, and the upper partials riding on it."],
+] : [
+  ["spectrogram", "Spectrogram", "The sound's level over time and frequency, black at −84 dB under its loudest."],
+  ["whole", "Whole note", "The whole sound to −60 dB: its waveform and its level in dB."],
+  ["onset", "Onset", "The start's first six half-waves."],
+  ["cycles", "Cycles", "Sixteen periods: the pitch against the grid, the wave's shape, and the upper partials riding on it."],
 ];
 let view = VIEWS[0][0];
 function pictures() {
@@ -447,7 +454,7 @@ function pictures() {
   document.querySelectorAll("#views button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === view)));
   if (!t.files[run]) { box.innerHTML = `<div class="nopic">${name} has no model: no pictures.</div>`; return; }
   const src = `images/${run}/${String(t.id).padStart(3, "0")}-${view}.png`;
-  box.innerHTML = `<a href="${src}" target="_blank" rel="noopener" title="Open full size"><img src="${src}" width="1560" height="736" alt="${name}: ${v[1].toLowerCase()} of the model and the recording"></a>`;
+  box.innerHTML = `<a href="${src}" target="_blank" rel="noopener" title="Open full size"><img src="${src}" width="1560" height="736" alt="${name}: ${v[1].toLowerCase()}${HAS_TAKE ? " of the model and the recording" : ""}"></a>`;
 }
 function setView(k) { view = k; pictures(); }
 for (const [k, label] of VIEWS) {
@@ -464,7 +471,7 @@ function move(dn, ds) {
 document.addEventListener("keydown", e => {
   if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
   if (e.code === "Space") { e.preventDefault(); stop(); }
-  else if (e.key === "x" || e.key === "X") { setSource(state.source === "take" ? state.model : "take"); play(); }
+  else if (HAS_TAKE && (e.key === "x" || e.key === "X")) { setSource(state.source === "take" ? state.model : "take"); play(); }
   else if (/^[1-9]$/.test(e.key) && SOURCES[+e.key - 1]) { setSource(SOURCES[+e.key - 1][0]); play(); }
   else if (e.key === "r" || e.key === "R") { state.repeat = !state.repeat; el("repeat").setAttribute("aria-pressed", String(state.repeat)); }
   else if (e.key === "v" || e.key === "V") setView(VIEWS[(VIEWS.findIndex(x => x[0] === view) + 1) % VIEWS.length][0]);
@@ -477,7 +484,8 @@ el("repeat").onclick = () => { state.repeat = !state.repeat; el("repeat").setAtt
 el("bar").addEventListener("pointerdown", seek);
 buildTagger();
 buildGrid();
-el("swapkey").textContent = `${SOURCES[0][1].toLowerCase()} ↔ ${MANY ? "model" : SOURCES[1][1].toLowerCase()}`;
+if (HAS_TAKE) el("swapkey").textContent = `${SOURCES[0][1].toLowerCase()} ↔ ${MANY ? "model" : SOURCES[1][1].toLowerCase()}`;
+else el("swapkey").parentElement.remove();
 el("numkeys").innerHTML = SOURCES.map((s, i) => `<kbd>${i + 1}</kbd>`).join("") + " " +
   SOURCES.map(s => s[1].replace("Model ", "")).join(", ").toLowerCase();
 select(DATA.takes[0].name);
